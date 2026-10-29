@@ -91,4 +91,4 @@ python tests/smoke_live.py --busy     # + EDITOR_BUSY: arm the router in KiCad w
 
 ## License
 
-Not chosen yet; see [LICENSE](LICENSE).
+Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Alex Tait.
