@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kicad-waymark"
+version = "0.1.0"
+description = "Waymark: an MCP server that routes, checks and rips up copper on the board open in KiCad 10 (octiroute engine)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp==2.3.0",
+    "kicad-python==0.8.0",      # kipy for KiCad 10.0.x (stock IPC API)
+    "jsonschema>=4",
+    "matplotlib>=3.8",
+    "shapely>=2",
+    "scipy>=1.11",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+waymark-mcp = "waymark.server:main"
+octiroute = "octiroute:main"
+
+[tool.setuptools]
+packages = ["waymark", "waymark.tools"]
+py-modules = ["octiroute"]
+
+[tool.setuptools.package-data]
+waymark = ["instructions.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "drc: runs kicad-cli DRC (a few seconds per test)",
+    "live: needs KiCad 10.0.x running with a board copy open (tests/test_live.py)",
+]

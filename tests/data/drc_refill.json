@@ -1,0 +1,192 @@
+{
+    "$schema": "https://schemas.kicad.org/drc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-10-10T21:21:02",
+    "ignored_checks": [
+        {
+            "description": "Footprint has no courtyard defined",
+            "key": "missing_courtyard"
+        },
+        {
+            "description": "Track endpoint not centered on via",
+            "key": "track_not_centered_on_via"
+        },
+        {
+            "description": "Tuning profile track geometries",
+            "key": "tuning_profile_track_geometries"
+        },
+        {
+            "description": "Footprint doesn't match symbol's footprint filters",
+            "key": "footprint_filters_mismatch"
+        },
+        {
+            "description": "Footprint component type doesn't match footprint pads",
+            "key": "footprint_type_mismatch"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.1",
+    "schematic_parity": [],
+    "source": "konnect-multivibraror-v1.kicad_pcb",
+    "unconnected_items": [
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 7 [/DIS] of U1 on F.Cu",
+                    "pos": {
+                        "x": 120.475,
+                        "y": 109.365
+                    },
+                    "uuid": "219f1d47-c3ab-4f79-b050-2c3bd2fc2d3e"
+                },
+                {
+                    "description": "Pad 1 [/DIS] of R2 on F.Cu",
+                    "pos": {
+                        "x": 125.5,
+                        "y": 109.175
+                    },
+                    "uuid": "b7678acb-62d4-4beb-9d8c-3ca6b00f3864"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 1 [/DIS] of R2 on F.Cu",
+                    "pos": {
+                        "x": 125.5,
+                        "y": 109.175
+                    },
+                    "uuid": "b7678acb-62d4-4beb-9d8c-3ca6b00f3864"
+                },
+                {
+                    "description": "Pad 2 [/DIS] of R1 on F.Cu",
+                    "pos": {
+                        "x": 125.5,
+                        "y": 107.325
+                    },
+                    "uuid": "6f771535-edd5-4b8b-8e69-280e17678d8a"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad A5 [/CC1] of J1 on F.Cu",
+                    "pos": {
+                        "x": 106.48,
+                        "y": 109.5
+                    },
+                    "uuid": "8fd66f30-fbeb-4b9c-8ed7-973046ea50e5"
+                },
+                {
+                    "description": "Pad 1 [/CC1] of R5 on F.Cu",
+                    "pos": {
+                        "x": 110.0,
+                        "y": 107.325
+                    },
+                    "uuid": "d957d6ae-30b8-4922-b867-b187fe7c1c36"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 5 [/CTRL] of U1 on F.Cu",
+                    "pos": {
+                        "x": 120.475,
+                        "y": 111.905
+                    },
+                    "uuid": "6ec78811-adcb-4fa5-8d96-c9da83e4f6a2"
+                },
+                {
+                    "description": "Pad 2 [/CTRL] of C3 on F.Cu",
+                    "pos": {
+                        "x": 121.775,
+                        "y": 114.5
+                    },
+                    "uuid": "b9990c03-62d0-4446-b226-b45cb0ca054e"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 2 [/LED_A] of R3 on F.Cu",
+                    "pos": {
+                        "x": 114.825,
+                        "y": 116.5
+                    },
+                    "uuid": "ebffb51a-6ce8-476e-bf14-962a95b3923e"
+                },
+                {
+                    "description": "Pad 2 [/LED_A] of D1 on F.Cu",
+                    "pos": {
+                        "x": 118.7875,
+                        "y": 116.5
+                    },
+                    "uuid": "aa9f740b-94d6-4d09-8e68-76985b07a9dd"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad B5 [/CC2] of J1 on F.Cu",
+                    "pos": {
+                        "x": 106.48,
+                        "y": 110.5
+                    },
+                    "uuid": "7b528881-904a-4f2f-a583-d30bfe6e22c9"
+                },
+                {
+                    "description": "Pad 1 [/CC2] of R4 on F.Cu",
+                    "pos": {
+                        "x": 110.0,
+                        "y": 114.325
+                    },
+                    "uuid": "15296e2f-e79b-4f2c-b958-5f0f3c90e3cc"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        }
+    ],
+    "violations": [
+        {
+            "description": "Footprint 'USB_C_Receptacle_GCT_USB4125-xx-x_6P_TopMnt_Horizontal' does not match copy in library 'Connector_USB'",
+            "items": [
+                {
+                    "description": "Footprint J1",
+                    "pos": {
+                        "x": 103.4,
+                        "y": 110.0
+                    },
+                    "uuid": "eda7c19a-a92a-494f-bc11-72d93541a062"
+                }
+            ],
+            "severity": "warning",
+            "type": "lib_footprint_mismatch"
+        }
+    ]
+}

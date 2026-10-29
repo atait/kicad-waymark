@@ -1,0 +1,26 @@
+{
+  "enabledMcpjsonServers": ["waymark", "konnect"],
+  "permissions": {
+    "allow": [
+      "mcp__waymark__board_status",
+      "mcp__waymark__render",
+      "mcp__waymark__get_selection",
+      "mcp__waymark__highlight",
+      "mcp__waymark__snapshot_to_disk",
+      "mcp__waymark__check_copper"
+    ],
+    "deny": [
+      "mcp__konnect__route_trace",
+      "mcp__konnect__route_pad_to_pad",
+      "mcp__konnect__route_differential_pair",
+      "mcp__konnect__add_via",
+      "mcp__konnect__delete_trace",
+      "mcp__konnect__modify_trace",
+      "mcp__konnect__copy_routing_pattern",
+      "mcp__konnect__apply_specctra_ses",
+      "mcp__konnect__refill_zones",
+      "mcp__konnect__run_drc",
+      "mcp__konnect__get_drc_violations"
+    ]
+  }
+}

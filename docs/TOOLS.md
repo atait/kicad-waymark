@@ -1,0 +1,573 @@
+# Waymark tool contract
+
+**Version 1.0** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: ten tools that
+read, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
+
+**Units.** mm, in KiCad board coordinates (y points down); angles in degrees. Coordinates to 1 nm (6 decimals).
+Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
+
+**Contents:** 1 At a glance · 2 Tools · 3 Shared schemas · 4 Behaviour rules · 5 Settings
+
+---
+
+## 1. At a glance
+
+| Tool | Group | Purpose | Writes to the board |
+|---|---|---|---|
+| `board_status` | read | Open connections by net, open problems, new DRC problems, rules, capabilities | No (DRC on a temp copy) |
+| `render` | read | PNG of a board region with the last checked copper overlaid; refreshes the viewer pane | No |
+| `get_selection` | read | The items the human has selected in KiCad, as references | No |
+| `highlight` | read | Selects existing items in the editor for the human, until the next call | No: a selection, not undo-tracked |
+| `snapshot_to_disk` | read | Writes the live board to a scratch file for the agent's own scripts | No |
+| `check_copper` | check | octiroute's exact checker plus a refill DRC on copper the agent designed | No (temp copy) |
+| `route_batch` | routing | Plans connections in order; commits each REACHED route as its own undo step | Yes: one undo step per route |
+| `commit_copper` | edit | Commits agent-designed copper that passes `check_copper` | Yes: one undo step |
+| `rip_up` | edit | Removes a route, the copper between two pads, listed items, or a region; vias included | Yes: one undo step |
+| `refill_zones` | edit | KiCad's own Fill All Zones | Yes: one undo step |
+
+octiroute is the engine (planning) and the exact checker; kicad-cli's refill DRC is the authority. Nothing is
+ever saved (§4.6).
+
+---
+
+## 2. Tools
+
+### 2.0 Rules every tool follows
+
+**Parameters**
+- `board` (string, required on every tool) is the absolute path of the `.kicad_pcb` the agent means. The server
+  compares it with the document open in KiCad's PCB editor and refuses with `WRONG_BOARD` if they differ.
+- Unknown parameters are refused with `BAD_INPUT`, never ignored. Calls are validated against the full schema;
+  `tools/list` shows nested objects by their shape (`{layer, x1, y1, x2, y2, width}`, `?` = optional) to keep
+  the tool text small.
+
+**Replies**
+- Every reply is one JSON object, the envelope (§3.1), sent as MCP structured content and as the same JSON in a
+  text block. `render`'s PNG is MCP image content beside it.
+- A reply is compact: a one-line `summary`, then structured fields. Long lists are capped and set `truncated`.
+- A route the engine refuses is not an error: it is a route result with status `BLOCKED` and a refusal (§3.4).
+  Errors (§3.9) are for calls that couldn't do their work.
+
+**Board state**
+- Every call reads the live board with kipy `get_as_string` (unsaved edits included; works in every editor state).
+- The server fingerprints the string. If it changed since the previous call and the server didn't change it,
+  the reply has `board_changed: true` and a short diff by net (§4.7).
+
+**Selection.** At the start of every call the server clears any highlight it set, and gives the human's own
+selection back (§4.2).
+
+**What no tool ever does:**
+- save the user's file (§4.6);
+- write inside the project folder (scratch files go to `WAYMARK_RUN_ROOT`, §5);
+- move or delete a locked item, or any item of a frozen net (§4.5);
+- leave a commit open: every commit is wrapped in `try/finally: drop_commit`.
+
+**Ids.** Committed routes get `r<n>` (for `rip_up route_id`), checks and uncommitted plans get `c<n>` (for
+`commit_copper check_id`). Both last while the server runs on this board; a restart, or KiCad opening another
+board, starts a new record.
+
+### 2.1 `board_status`
+
+**Purpose.** What is still open, what is wrong, and what the engine models. A refill DRC on a temp copy; never saves.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `board` | string | required | |
+| `nets` | [string] | all | Limits the reply to these nets |
+| `detail` | `brief` \| `summary` \| `full` | `brief` | Below |
+
+**Returns**, every detail: `open_problems` {`now`, `unconnected`, `new_drc_errors`, `start`, `best`} (§4.3),
+`kicad` (which KiCad, version and socket), `drc_seconds`, `drc_reused_from_call` (set when the DRC was reused
+because the board is unchanged), `detail`.
+- `brief`: `classes` (one line per netclass), `nets` (one line per net with open connections: `"/DIS [Default]:
+  2 open, 0 done"`), `open` (one line per open connection: pads, positions, layers, distance), `new_drc` (one
+  line per new DRC problem).
+- `summary` / `full`: `unconnected` [{`net`, `from` {`pad`, `x`, `y`, `layers`}, `to` {…}, `distance_mm`,
+  `net_class`}] (a zone island gives `pad: null`), `by_net` [{`net`, `open`, `done`, `net_class`, `width`,
+  `clearance`, `via` [d, drill], `frozen`}], `new_drc` [problem], `rules` {`netclasses` [{`name`, `width`,
+  `clearance`, `via`, `nets`}], `board` {`min_clearance`, `edge`, `hole`, `hole_to_hole`}}, `capabilities`
+  (§3.8), `frozen` {`nets`, `locked_items`}, `routes` [{`route_id`, `name`, `nets`, `items`}]. `full` adds every
+  net and `drc_problems` (every DRC problem, new or not).
+
+**Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (unknown net), `TIMEOUT` (the DRC took over 60 s).
+
+### 2.2 `render`
+
+**Purpose.** A picture for the agent and a preview pane for the human of copper that may not exist on the board yet.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `region` | {`x1`, `y1`, `x2`, `y2`} \| {`around`: pad ref or uuid, `margin`} | whole board | `margin` default 3 mm |
+| `layers` | [string] | all copper | Drawn overlaid, one colour per layer |
+| `nets` | [string] | none | Emphasised; others dimmed |
+| `overlay` | `last` \| `none` | `last` | The copper of the last `check_copper` or `route_batch`, outlined, problems marked x |
+| `image` | bool | true | false: only the path |
+| `px_per_mm` | number | fits 2000 px | |
+
+**Returns:** `png_path`, `pane_updated`, `region`, `layers`, `overlay`, `size_px`, `ratsnest` (open connections
+drawn dashed, from the last DRC of this board), `seconds`; the PNG as image content.
+**Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (empty region, unknown layer or net).
+
+### 2.3 `check_copper`
+
+**Purpose.** Checks copper the agent designed, before it is committed: octiroute's exact checker, then a refill
+DRC on a temp copy with the copper added, compared with the board alone. Writes nothing.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `net` | string | required with `tracks`/`vias` | |
+| `tracks` | [{`layer`, `x1`, `y1`, `x2`, `y2`, `width`}] | [] | |
+| `vias` | [{`x`, `y`, `size`, `drill`}] | [] | Through vias |
+| `routes` | [{`net`, `name`?, `tracks`, `vias`}] | — | Instead of `net`/`tracks`/`vias`: several routes, each an obstacle to the others |
+| `drc` | bool | true | false: the exact checker only |
+
+**Returns:** `check_id`; `ok_copper` (no error-severity problem from the checker and no new DRC error: the verdict
+on the copper; the envelope's `ok` only says the call worked); `problems` [problem] (clearance, edge, keepout,
+mask aperture, not 45°, acute corner, via); `warnings` [problem] (same-net overlap, hygiene, via in pad);
+`drc` {`ran`, `seconds`, `reused`, `new` [problem], `resolved` [problem], `closes` [{`net`, `from`, `to`}],
+`unconnected_after`, `pour_islands`}; `open_problems_if_committed`; `open_problems_now`; `pour_islands`;
+`notes`; `fingerprint`; `pane_updated`, `png_path`.
+
+`pour_islands` lists pours the copper cuts apart (a net's pads no longer joined by its refilled pour), each with
+a message naming where; the summary says `POUR ISLANDS`.
+
+**Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (malformed track, unknown layer or net), `TIMEOUT`.
+
+### 2.4 `highlight` and `get_selection`
+
+**`highlight`** points the human at existing items with the editor's selection highlight.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `items` | [REF.PAD \| REF.PAD@x,y \| uuid] | — | Exactly one of `items` / `region` |
+| `region` | {`x1`, `y1`, `x2`, `y2`, `layers`?, `nets`?} | — | Every track, via and pad touching it |
+| `hold` | `next_call` \| `call` | `next_call` | `next_call`: until the next Waymark call starts; `call`: for `seconds`, cleared before the reply |
+| `seconds` | number | 3 | With `hold: "call"` only; at most 10 |
+
+**Returns:** `selected`, `items` [{`kind`, `ref`, `uuid`}], `hold`, `replaced_human_selection`,
+`human_selection_saved`. **Errors:** `EDITOR_BUSY` (selection changes need an idle editor, §4.1), `WRONG_BOARD`,
+`BAD_INPUT` (no such item), `UNKNOWN_ROUTE` (a route id: use `rip_up dry_run` to show a route).
+
+**`get_selection`** ("route between the pads I've selected") returns `count`, `items` [{`kind` (`pad` \| `track`
+\| `arc` \| `via` \| `footprint` \| `zone`), `ref`, `uuid` (null for pads), `net`, `layer`, `layers`, and the
+geometry (`x`, `y`; `x1`…`y2`, `width`; `size`, `drill`)}], `pads` [REF.PAD], `nets`, `counts` {kind: n}, `other`
+[uuid] (selected items it doesn't map, such as graphics). Read-only; works in every editor state. The frame
+clears Waymark's own highlight first, so the reply is the human's selection.
+
+### 2.5 `route_batch`
+
+**Purpose.** Routes many connections in one call. It plans them in the order given, each later one treating the
+earlier ones as obstacles, and commits each REACHED route as its own undo step.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `connections` | [connection] | required, 1–100 | In order |
+| `defaults` | connection fields | {} | Applied to every connection that doesn't set its own (every field but `from`, `to`) |
+| `dry_run` | bool | false | Plan, check and DRC; commit nothing |
+| `stop_at_first` | `never` \| `blocked` | `never` | `blocked`: after the first connection that isn't REACHED or CHOICE, the rest are NOT_TRIED |
+| `on_choice` | `hold` \| `use_default` | `hold` | §4.4 |
+| `max_holds` | int | 3 | At most this many CHOICE holds per call (§4.4) |
+| `time_budget_s` | number | 120 | The whole call; at most 300 |
+| `detail` | `brief` \| `full` | `brief` | `brief`: one line per connection (`lines`); `full`: every route result (`connections`) |
+
+Connection fields:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `from` | endpoint (§3.2) | required | |
+| `to` | endpoint \| `"copper"` | required | `"copper"`: the nearest copper of the net not yet joined to `from` (a via, or a point on a track; this call's earlier plans count) |
+| `net` | string | from the pads | Only when neither end is a pad |
+| `name` | string | `"FROM -> TO"` | How later refusals refer to this connection |
+| `landmarks` | [landmark] (§3.2) | [] | Pinned, in order |
+| `layers` | [string] | all copper | Allowed layers |
+| `lanes` | [lane] (§3.2) | [] | Soft corridors |
+| `width` | mm | the netclass | |
+| `via` | [size, drill] | the netclass | |
+| `vias` | bool | true | false = no vias |
+| `via_in_pad` | bool | false | |
+| `time_budget_s` | number | 10 | Per connection; at most 60 |
+
+**Behaviour**
+1. Plan each connection in order with octiroute. Copper planned earlier in the call is an obstacle, and a
+   refusal names it as `planned` with its `route`.
+2. Run the exact checker on each plan. A plan the engine flags itself is BLOCKED `check_failed` and isn't
+   reserved for later connections. A checker problem that names no item (an acute corner, a segment off 45°)
+   becomes a blocker of kind `unknown`; one at a landmark sets `illegal_target`.
+3. Run one refill DRC on a temp copy holding every REACHED route. A connection whose copper is in a new DRC error
+   becomes BLOCKED (reason `drc`), its copper dropped, and the DRC re-run once on the rest: at most two refill
+   DRCs per call. A violation that names none of the planned items goes to the route whose copper is nearest it,
+   and its message says so.
+4. Hold any connection with a material alternative as CHOICE (§4.4).
+5. If the live board changed while planning (the human edited), re-check every route still to commit against the
+   fresh board; one that fails is BLOCKED `check_failed` (note "the board changed while planning").
+6. Commit each remaining REACHED route as its own kipy commit, message `Waymark: route <net> <from> -> <to>`, so
+   each is one undo step with its own `route_id`. Every created item is read back from the live board (`verified`).
+7. Measure open problems once, at the end (§4.3).
+
+**Returns:** `connections` [route result (§3.3)] (with `detail: full`) or `lines` [string] (brief), one per
+input in order; counts `committed`, `undo_steps`, `choices`, `choices_past_cap`, `blocked`, `errors`,
+`not_tried`; `drc` {`runs`, `seconds`}; `open_problems` {`before`, `after`, `after_source` (`measured`, or
+`projected` when both DRCs were used and the committed copper differs from the last DRC's)}; `seconds`;
+`dry_run`; `verified` {`ok`, `mismatches`} (null when nothing was committed); `notes`; `pour_islands`;
+`pane_updated`, `png_path`.
+
+Every REACHED or CHOICE route that wasn't committed (a dry run, a hold, a busy editor) carries a `check_id`, and
+a CHOICE's via-free side has its own (`via_free.check_id`): `commit_copper(check_id)` commits exactly that copper
+without pasting it back, while the board is unchanged.
+
+**Errors:**
+- `EDITOR_BUSY`, with `partial: true`. Routes committed before the editor became busy stay committed; every later
+  route comes back with its planned copper and `committed: false`. `error.details` has `committed` [route_id] and
+  `not_committed` [name]; the envelope carries the full result.
+- `WRONG_BOARD`, `NO_BOARD`, `TIMEOUT`, `BAD_INPUT` (a malformed call). A bad endpoint in one connection makes
+  only that connection `ERROR`; the rest still run.
+
+### 2.6 `commit_copper`
+
+**Purpose.** Commits copper the agent designed itself (or a plan held by `route_batch`), as one undo step, once it
+passes the check. The path for geometry the engine can't find: buses, nesting, via fields.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `net`, `tracks`, `vias` | as `check_copper` | | Or `routes` (several nets, still one undo step) |
+| `check_id` | string \| [string] | none | Alone (no copper): commits exactly the copper of those checks, refused if the board changed since. With copper: if identical and the board unchanged, its DRC is reused |
+| `message` | string | `Waymark: copper <net>` | Undo text |
+
+**Behaviour.** Always re-runs the exact checker; re-runs the refill DRC unless `check_id` covers this exact
+copper on this exact board; commits only with no error-severity problem. New DRC warnings (e.g.
+`isolated_copper`) don't block the commit; they are reported. If the human edits during the check, it checks
+again on the new board before writing.
+
+**Returns:** `status` (`COMMITTED` \| `REFUSED`), `route_ids` (one per route), `created` {`tracks`, `vias`}
+[uuid], `undo_message`, `check` (as `check_copper`), `refusal` (null, or reason `check_failed` / `drc`, §3.4),
+`verified`, `pour_islands`, `open_problems` {`before`, `after`}.
+
+**Errors:** `EDITOR_BUSY` (nothing written; the check result is still in the reply), `WRONG_BOARD`, `FROZEN`,
+`BAD_INPUT` (unknown or failed `check_id`, a stale one alone), `TIMEOUT`.
+
+### 2.7 `rip_up`
+
+**Purpose.** Removes copper in one call and one undo step, vias included. Give exactly one selector:
+
+| Selector | Removes |
+|---|---|
+| `route_id` (string or [string]) | The tracks and vias that route committed. Items edited or deleted since are skipped and listed |
+| `net` + `between` [padA, padB] | The tracks and vias on the shortest copper path between two pads of the net, with dangling stubs on it. A path that also serves a third pad or a zone is `BAD_INPUT` naming it. `net` alone is `BAD_INPUT` |
+| `items` [uuid] | Exactly those tracks and vias |
+| `region` {`x1`, `y1`, `x2`, `y2`, `layers`?, `nets`?} | Every track touching the rectangle and every via centred in it |
+
+Also `dry_run` (bool): highlight what would go (until the next call) and list it, removing nothing.
+
+**Behaviour**
+- A via this removal leaves with no track of its net is removed too, unless it joins a zone of its net
+  (stitching) or a kept locked track.
+- Pads, zones, footprints and graphics are never removed, nor are locked items or items of frozen nets:
+  - **one connection** (`route_id`, `net` + `between`): if any of its items is locked, the call is refused with
+    `LOCKED` and nothing is removed; a connection comes off whole or not at all;
+  - **a region or item list:** the unlocked items go, locked ones are kept and listed in `kept_locked`;
+  - items of frozen nets are kept and listed in `kept_frozen`, whatever the target.
+
+**Returns:** `removed` {`tracks`, `vias`, `by_net` {net: {tracks, vias}}, `uuids`}, `kept_locked`, `kept_frozen`,
+`skipped`, `undo_message`, `dry_run`, `notes`, `open_problems` {`before`, `after`}.
+
+**Errors:** `EDITOR_BUSY` (removal needs a commit, `dry_run` the selection), `LOCKED` (`details.locked`
+[{`uuid`, `kind`, `net`, `ref`, `layer`}]), `UNKNOWN_ROUTE`, `BAD_INPUT`, `WRONG_BOARD`.
+
+### 2.8 `refill_zones`
+
+**Purpose.** Refills every zone of the live board (KiCad's own Fill All Zones), so the pours the human sees match
+the copper. One undo step, which KiCad names "Fill Zone(s)". Run it once at the end of the routing. The refill is
+the server's change, so the next call doesn't report `board_changed`.
+
+**Returns:** `refilled` (false when the board has no zones), `zones`, `seconds`, `undo_message`,
+`board_changed_by_fill`. **Errors:** `EDITOR_BUSY` (nothing refilled), `WRONG_BOARD`, `NO_BOARD`.
+
+### 2.9 `snapshot_to_disk`
+
+**Purpose.** Writes the live board string, with the `.kicad_pro` and any `.kicad_dru` beside it, to `path`
+(an absolute directory, or a `.kicad_pcb` path), which must be outside the project folder, for the agent's own
+scripts. Read-only on the board. **Returns:** `files` {`pcb`, `pro`, `dru`}, `fingerprint`. **Errors:**
+`WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (a path inside the project folder, relative, or not writable).
+
+---
+
+## 3. Shared schemas
+
+Every key listed is always present: null, [], false or 0 when it has no value.
+
+### 3.1 Envelope
+
+| Key | Type | Meaning |
+|---|---|---|
+| `contract` | `"1.0"` | This document's version |
+| `server` | {`name`: `"waymark"`, `version`} | |
+| `tool` | string | |
+| `ok` | bool | False exactly when `error` is set |
+| `error` | null \| error (§3.9) | |
+| `partial` | bool | The call did part of its work before the error; that part is in the reply |
+| `summary` | string | One line |
+| `board` | string | The open board's path |
+| `board_changed` | bool | §4.7 |
+| `changes` | null \| {`by_net` {net: {`tracks` [+added, −removed], `vias` [+, −]}}, `footprints_moved` [ref]} | When `board_changed` |
+| `progress` | {`open_problems`, `start`, `best`} | §3.7 |
+| `truncated` | bool | A list in this reply was capped |
+| *tool fields* | | §2 |
+
+### 3.2 References: endpoints, landmarks, lanes, items, regions
+
+**Endpoint**
+- `"REF.PAD"`: all pads sharing that name form one target; the result's `from_pad`/`to_pad` say which was used,
+  as `REF.PAD@x,y`.
+- `"REF.PAD@x,y"`: one copy of a shared pad name.
+- `{x, y, layer?}`: a point on copper of the net. It takes the layers of the net's copper under it; a point with
+  no copper of the net and no `layer` is an error.
+
+**Landmark** `{x, y, layer?, layers_after?}`
+- The route passes exactly through it.
+- With `layer`, the route leaves the landmark on that layer; if it arrives on another, the via is exactly at the landmark.
+- `layers_after` limits the layers from this landmark to the next (or the end): "B.Cu only after this landmark".
+- A landmark inside another item's clearance is refused before any search (`target_illegal`, `illegal_target` set).
+
+**Lane** (soft) `{path: [[x, y], …], layer?, half_width?, strength?}`
+- Inside the corridor (path ± `half_width`, default track width + clearance), on its layer (or any), a mm of track
+  costs `(1 − strength) ×` normal; `strength` 0–1, default 0.5 (1 counts as 0.95).
+- Leaving a lane is not a refusal. The result reports per lane `inside_mm`, `lane_mm`, `followed_mm` and `left`.
+
+**Items:** pads by `REF.PAD`; tracks and vias by full uuid; committed routes by `route_id` (`r<n>`).
+**Region:** `{x1, y1, x2, y2, layers?, nets?}`.
+
+### 3.3 Route result
+
+One per connection of `route_batch` (`detail: full`).
+
+| Key | Type | Meaning |
+|---|---|---|
+| `connection` | int | Index in the batch |
+| `choice` | null \| `held` \| `default_authorised` \| `default_committed_at_cap` | How a material alternative was handled (§4.4) |
+| `name`, `net`, `from`, `to` | string | As given (`to` may be `"copper"`) |
+| `from_pad`, `to_pad` | string \| null | Pads actually used |
+| `to_copper` | null \| {`kind`, `x`, `y`, `layer`, `uuid`, `route`} | The copper a `"copper"` target reached |
+| `status` | `REACHED` \| `BLOCKED` \| `CHOICE` \| `ERROR` \| `NOT_TRIED` | Below |
+| `error` | string \| null | With `ERROR` / `NOT_TRIED` |
+| `width`, `via`, `layers`, `landmarks` | | As used |
+| `lanes` | [{lane…, `inside_mm`, `lane_mm`, `followed_mm`, `left`}] | Adherence |
+| `tracks`, `vias` | | The route's copper, in `check_copper`'s format |
+| `segments`, `via_count`, `length_mm`, `cost` | numbers | `cost` = length × layer cost + turns + 1.5 per via |
+| `problems`, `warnings` | [problem] | From the exact checker |
+| `refusal` | null \| refusal | With `BLOCKED` |
+| `via_free` | null \| {`layer`, `found`, `used`, `status`, `seconds`, `budget_s`, `result`, `stopped_by`, `cost`, `length_mm`, `allowance`, `with_vias`, `pours_cut`, `route`, `check_id`} | The via-free attempt (§4.4) |
+| `drc` | null \| {`ran`, `new` [problem]} | This route's share of the refill DRC |
+| `pour_islands` | [object] | Pours this route cuts apart |
+| `committed`, `route_id`, `undo_message`, `created` {`tracks`, `vias`} | | |
+| `check_id` | string \| null | For an uncommitted REACHED or CHOICE route |
+| `search` | [object] | Per leg: strict and relaxed outcome |
+| `seconds` | number | |
+
+Statuses:
+- **REACHED**: legal and complete to `to`, through every landmark exactly; exact checker clean, no new DRC error.
+- **BLOCKED**: refused; `refusal` says why. octiroute never stops short: its refusal gives `closest` instead.
+- **CHOICE** (`on_choice: "hold"` only): legal, but a materially different legal route exists (§4.4). Not
+  committed; both routes are in the result.
+- **ERROR**: bad input for this connection (unknown pad, pads on different nets, a frozen net).
+- **NOT_TRIED**: `stop_at_first` or the call budget stopped before it.
+
+### 3.4 Refusal
+
+| Key | Type | Meaning |
+|---|---|---|
+| `reason` | `start_illegal` \| `target_illegal` \| `walled_off` \| `search_exhausted` \| `check_failed` \| `drc` | What failed. `check_failed`: the exact checker found a problem; `drc`: the refill DRC found a new error |
+| `cause` | `order` \| `landmark` \| `endpoint` \| `layers` \| `budget` \| `mask_aperture` \| `drc` \| `space` | First match, in this order: a `planned` blocker → `order`; an illegal landmark → `landmark`; a `layer` blocker → `layers`; illegal start or target → `endpoint`; timed out or expansion cap → `budget`; a mask aperture → `mask_aperture`; reason `drc` → `drc`; else `space` |
+| `cause_text` | string | One sentence naming the direction of the fix (for `order`: the route to rip up) |
+| `net` | string | |
+| `leg` | null \| {`index`, `from` [x, y], `to` [x, y]} | The leg that failed |
+| `illegal_target` | null \| {`what`: `to` \| `from` \| `landmark`, `index`, `x`, `y`, `layer`} | |
+| `closest` | null \| {x, y, layer} | Closest point reached |
+| `enclosed` | null \| `start` \| `target` | Which side is walled off |
+| `blockers` | [blocker] | Copper planned earlier in the call first |
+| `vias_tried` | [{x, y, `hit`: blocker}] | Failed via spots near the target |
+| `vias_legal_nearby` | int \| null | |
+| `allowed` | {`layers`, `vias`, `via`, `via_in_pad`, `width`, `clearance`} | What the search was allowed |
+| `timed_out`, `expansion_cap_hit` | bool | |
+| `budget_s`, `expanded` | number \| null | |
+| `problems` | [problem] | For `check_failed` and `drc` |
+| `note` | string \| null | e.g. "a corridor exists with clearances 0.070 mm smaller, but it could not be made legal" |
+
+### 3.5 Blocker
+
+| Key | Type | Meaning |
+|---|---|---|
+| `kind` | `pad` \| `track` \| `arc` \| `via` \| `zone` \| `graphic` \| `keepout` \| `hole` \| `board_edge` \| `mask_aperture` \| `layer` \| `unknown` | |
+| `ref` | string | `REF.PAD`, `track 157294ee`, `planned via of <route>`, `GND zone`, … |
+| `net` | string \| null | |
+| `layer` | string | `all` for a via or hole |
+| `uuid` | string \| null | |
+| `at` | null \| {x, y} | |
+| `distance`, `clearance` | mm | The gap (negative = overlap) and the required clearance |
+| `rule` | string | Which rule set the clearance |
+| `planned`, `route` | bool, string \| null | Copper planned earlier in this call, and which connection |
+| `locked` | bool | Locked in KiCad, so `rip_up` won't remove it |
+| `found` | `wall` \| `near_target` \| `near_closest` \| `relaxed_corridor` \| `landmark` \| null | Where the search met it |
+
+### 3.6 Problem
+
+| Key | Type | Meaning |
+|---|---|---|
+| `kind` | string | DRC: KiCad's type unchanged (`starved_thermal`, `isolated_copper`, `solder_mask_bridge`, `clearance`, …). Checker: `clearance`, `edge`, `keepout`, `mask_aperture`, `not_45`, `acute_corner`, `via`, `via_in_pad`, `same_net_overlap`, `hygiene_short`, `hygiene_collinear`, `hygiene_pad_entry` |
+| `severity` | `error` \| `warning` \| `note` | Checker: `error`, except `same_net_overlap` and `hygiene_*` (`warning`) and `via_in_pad` (`note`) |
+| `source` | `checker` \| `drc` | |
+| `new` | bool | Not in the DRC baseline (§4.3); checker problems are always new |
+| `message`, `layer`, `at`, `rule`, `distance`, `clearance`, `route` | | |
+| `items` | [{`kind`, `ref`, `net`, `layer`, `uuid`}] | What is involved |
+
+### 3.7 Progress block
+
+`progress` in every reply: `open_problems` (the last measurement, §4.3), `start` (the first) and `best` (the
+lowest, measured or projected by a check). null before the first measurement.
+
+### 3.8 Capabilities
+
+`board_status(detail="summary").capabilities` states what the engine models, every key even when the answer is no:
+`engine` (`octiroute <version>`), `kicad`, `modes` (`["walkaround"]`; there is no shove), `partial` (false),
+`vias` (`through only`), `preview_is_exact` (true: committed copper is exactly the plan), `legality_is_exact`
+(false: the refill DRC is the authority), `clearance` (pairwise: the larger of the two items' clearances, never
+below the board minimum), `tolerance_mm` (0.0001), `custom_rules` (`not modelled` when the project has a
+`.kicad_dru`), `shapes`, `zone_fills` (ignored while planning), `thermals` (refill DRC only), `mask_apertures`,
+`lanes`, `layer_limits`, `hygiene` (true), `arcs` (not produced), `diff_pairs`, `length_tuning`, `shove` (false),
+`time_budget_s` {`default`: 10, `max`: 60, `via_free`: 2}.
+
+### 3.9 Error
+
+`{code, message, retry_after_s, details}`.
+
+| Code | When |
+|---|---|
+| `BAD_INPUT` | Malformed or unknown parameter, unknown pad, layer or net, wrong selector count |
+| `WRONG_BOARD` | `board` isn't the document open in the PCB editor |
+| `NO_BOARD` | KiCad not reachable, the API off, or no board open |
+| `EDITOR_BUSY` | A write or selection change met AS_BUSY after the bounded retry (§4.1). `retry_after_s: 5` |
+| `UNKNOWN_ROUTE` | No such `route_id` |
+| `FROZEN` | Routing or committing on a frozen net |
+| `LOCKED` | `rip_up` of one connection that has a locked item; `details.locked` names them |
+| `TIMEOUT` | The refill DRC took over 60 s |
+| `INTERNAL` | A server bug; `details.trace_id`, and the trace in `errors.log` in the scratch directory |
+
+---
+
+## 4. Behaviour rules
+
+### 4.1 EDITOR_BUSY
+- While any tool other than the idle selection tool is active in the PCB editor (the router armed or mid-route,
+  a move, the draw tools, a modal dialog), KiCad answers commits and selection changes with AS_BUSY at once.
+- `get_as_string` still works in every state, so `board_status`, `render`, `check_copper`, `get_selection` and
+  every `route_batch` plan always work. The live string doesn't contain a route the human hasn't finished.
+- Commits, removals, refills and selection changes retry 3 times over about 1.5 s, then return `EDITOR_BUSY`:
+  "The human has a tool or dialog active in the PCB editor. Planning still works; commit when the editor is
+  idle." There is never a silent wait that could land in the middle of the human's edit.
+- Work done before the error stays done; work not committed comes back in the reply (`partial`).
+
+### 4.2 Previews and the highlight
+- **Proposed copper** is never put into the board as a preview. It is shown in the `render` PNG and in a viewer
+  pane: `<WAYMARK_RUN_ROOT>/pane.html`, which reloads `pane.png` whenever `render`, `check_copper` or
+  `route_batch` rewrites it (open it in a browser beside KiCad).
+- **Existing items** are shown with the selection highlight (`highlight`, `rip_up dry_run`). The highlight is a
+  real selection, so the human's next M or Delete would act on it: it never outlives the next Waymark call. The
+  human's own selection is saved when the highlight is set and given back when it clears, unless they have
+  changed it since (then their newer state wins and only Waymark's items are deselected). If the editor is busy
+  when the next call starts, the reply says the highlight is still there.
+
+### 4.3 Open problems and the DRC baseline
+- `open problems` = unconnected items + new DRC errors, from kicad-cli's refill DRC of the live board on a temp copy.
+- The first DRC on a board is the **baseline**. A DRC problem is new if it isn't in the baseline. A
+  `solder_mask_bridge` counts as new only when one of its items is copper this server created.
+- A board-only DRC is reused while the board's fingerprint is unchanged (`drc_reused_from_call`); a check's DRC
+  (board plus candidate copper) never is.
+- `route_batch`, `commit_copper` and `rip_up` report `open_problems` {before, after}; `check_copper` reports
+  `open_problems_if_committed`.
+
+### 4.4 The engine never makes a design trade-off silently
+- **Via vs via-free.** When a route uses vias, octiroute also tries a via-free route on the start layer (2 s). If
+  its cost is within the via route's cost plus the allowance (two vias, 3.0), the via-free route is used. Beyond
+  the allowance both come back: `via_free` has the alternative's `cost`, `length_mm` and `pours_cut`, and
+  `with_vias` the default's. `pours_cut` estimates the zones each would split, from the zone outline, not a
+  refill: compare routes rather than read absolute island counts. "No via-free path found" means only that this
+  search found none.
+- **Who chooses.** With `on_choice: "hold"` (the default) such a connection comes back as CHOICE, uncommitted;
+  its default copper stays reserved for the rest of the call, and both sides carry a `check_id`. The agent (or
+  the human it asks) commits the pick with `commit_copper(check_id)`, which checks it again.
+  `on_choice: "use_default"` authorises the default in advance; the result still shows the alternative.
+- **Cap.** At most `max_holds` (default 3) holds per call. Past it, the default commits and the alternative is
+  reported (`choice: "default_committed_at_cap"`, named in the summary). Later connections are planned once,
+  around the held default; the server doesn't branch.
+- **Generally**, the server never relaxes a rule, changes a width or via size the agent gave or the netclass set,
+  allows via-in-pad unless asked, or commits copper with a new DRC error.
+
+### 4.5 Locked and frozen items
+- **Locked** items (KiCad's lock flag, read from the live string) are never moved or deleted. octiroute only walks
+  around things, so routing never moves anything. `rip_up` refuses a one-connection target that has a locked
+  item (`LOCKED`) and keeps and lists locked items for a region or an item list.
+- **Frozen nets** (`WAYMARK_FROZEN_NETS`, §5): routing or committing on one returns `FROZEN` (an `ERROR`
+  connection in a batch); `rip_up` keeps their items.
+
+### 4.6 It never saves
+- No tool saves the user's file or writes into the project folder. DRC and checks run on temp copies in the
+  scratch directory; kicad-cli runs without `--save-board`.
+- Saving is the human's job. Don't use another server's DRC that saves first (Konnect's `run_drc` with
+  `sync_live_board` refills, saves the user's file and then checks).
+
+### 4.7 The live board, and the human's edits
+- Every call reads the live string, which includes the human's unsaved edits.
+- A changed fingerprint the server didn't cause sets `board_changed` and `changes`.
+- Plans are checked again before they are committed (`route_batch` step 5, `commit_copper`).
+- The agent calls `board_status` before planning further after a change.
+
+### 4.8 Endpoints, landmarks, lanes and layer limits
+§3.2 defines them. A route is REACHED only if it passes exactly through every landmark; a landmark that can't be
+kept gives BLOCKED with `illegal_target`, never REACHED through some other point. Lanes are soft.
+
+### 4.9 Clearance, and what isn't modelled
+- An item's own clearance is its local override (pad, then footprint, then zone) or its netclass; between two
+  items the larger applies; net-less copper uses Default; the board's `min_clearance` is a floor; round shapes
+  are measured exactly; a gap may be 100 nm short of its rule (KiCad allows 500 nm).
+- Not modelled while planning: custom `.kicad_dru` rules, thermal spokes, zone fills, arcs. On a board with a
+  `.kicad_dru`, checks carry the note "custom rules not modelled; the refill DRC judges".
+- **The refill DRC is the authority.** The engine's own verdicts are conservative: it can refuse what DRC allows.
+
+### 4.10 Mask apertures
+Board-level F.Mask and B.Mask shapes (graphics on the mask layers, not pad openings) are obstacles for tracks on
+F.Cu and B.Cu. They appear with kind `mask_aperture` and rule `mask aperture`; the required gap is the project's
+`solder_mask_to_copper_clearance` (default 0); an unfilled shape exposes only its stroke.
+
+### 4.11 Thermals and pours
+Every check and commit includes a refill DRC, which catches `starved_thermal` and `isolated_copper`. Copper that
+adds a new DRC **error** is not committed (BLOCKED `drc` in a batch, REFUSED from `commit_copper`). New
+**warnings** are reported and not counted in open problems. Copper that cuts a pour apart is reported in
+`pour_islands`.
+
+### 4.12 Geometry hygiene
+Copper the engine makes has no collinear consecutive segments, no segment shorter than the track width (unless
+needed to reach a pad), and ends at its first corner inside the pad. Copper the agent designs gets the same
+checks in `check_copper` as `hygiene_*` warnings; the server never changes it silently.
+
+### 4.13 Konnect beside Waymark
+Waymark does the copper; Konnect (if installed) does everything else: parts, footprints, nets, netclasses and
+rules, the schematic, exports. Deny Konnect's tools that draw or delete copper or refill (`route_trace`,
+`route_pad_to_pad`, `route_differential_pair`, `add_via`, `delete_trace`, `modify_trace`,
+`copy_routing_pattern`, `apply_specctra_ses`, `refill_zones`): they bypass Waymark's checks and undo naming.
+Deny its DRC tools that save the board (`run_drc`, `get_drc_violations`): `board_status` and `check_copper`
+replace them. `examples/.claude/settings.json` does both.
+
+---
+
+## 5. Settings
+
+Environment variables of the server process (set them in `.mcp.json` `env`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WAYMARK_RUN_ROOT` | `~/.cache/waymark/runs` | Scratch directory: temp copies, DRC JSON, renders, the viewer pane. Refused if inside the project folder |
+| `WAYMARK_FROZEN_NETS` | none | Comma-separated nets no tool may route, commit or rip up |
+| `WAYMARK_KICAD_CLI` | `kicad-cli` on PATH, else the KiCad app's | kicad-cli for the refill DRC |
+| `WAYMARK_NODE_BUDGET` | unset (wall time) | Engine budget in grid nodes per 10 s of `time_budget_s`: repeatable plans on any machine |
+| `KICAD_API_SOCKET` | KiCad's default | e.g. `ipc:///tmp/kicad/api-<pid>.sock` when several KiCads run |
+
+KiCad's API must be on (Preferences > Plugins > Enable KiCad API).

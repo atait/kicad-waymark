@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "waymark": {
+      "command": "/ABSOLUTE/PATH/TO/envs/waymark/bin/python",
+      "args": ["-m", "waymark.server"],
+      "env": {}
+    },
+    "konnect": {
+      "command": "/ABSOLUTE/PATH/TO/KiCad/10.0/3rdparty/plugins/com_github_mixelpixx_konnect/bin/konnect"
+    }
+  }
+}

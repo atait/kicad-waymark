@@ -1,0 +1,148 @@
+"""Fixtures: a fake KiCad over saved board strings (no KiCad needed) and a fake DRC runner."""
+import copy
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from waymark.live import AsBusy
+from waymark.server import Waymark
+
+DATA = Path(__file__).parent / 'data'
+STEM = 'konnect-multivibraror-v1'
+
+
+class FakeLive:
+    """The LiveBoard interface over a board string. `busy` = how many selection calls answer AS_BUSY."""
+
+    def __init__(self, board_path, text):
+        self.path, self.text = Path(board_path).resolve(), text
+        self.selection, self.busy, self.log, self.reachable = [], 0, [], True
+        self.commits = []                  # undo messages, one per pushed commit
+
+    def _check(self):
+        from waymark.envelope import WaymarkError
+        if not self.reachable:
+            raise WaymarkError('NO_BOARD', 'KiCad is not reachable (fake)')
+
+    def _maybe_busy(self, what):
+        self.log.append(what)
+        if self.busy:
+            self.busy -= 1
+            raise AsBusy()
+
+    def doc_path(self):
+        self._check()
+        return self.path
+
+    def info(self):
+        self._check()
+        return {'version': '10.0.7', 'full_version': '10.0.7-fake', 'socket': 'fake',
+                'line': 'KiCad 10.0.7 (fake) at fake'}
+
+    def get_string(self):
+        self._check()
+        self.log.append('get_string')
+        return self.text
+
+    def selection_ids(self):
+        from waymark.live import busy_retry
+        return busy_retry(lambda: (self._maybe_busy('get_selection'), list(self.selection))[1], sleep=lambda s: None)
+
+    def select(self, uuids):
+        from waymark.live import busy_retry
+
+        def f():
+            self._maybe_busy('add_to_selection')
+            self.selection += [u for u in uuids if u not in self.selection]
+            return len(self.selection)
+        return busy_retry(f, sleep=lambda s: None)
+
+    def deselect(self, uuids):
+        from waymark.live import busy_retry
+
+        def f():
+            self._maybe_busy('remove_from_selection')
+            self.selection = [u for u in self.selection if u not in uuids]
+            return len(self.selection)
+        return busy_retry(f, sleep=lambda s: None)
+
+    def create_copper(self, tracks, vias, message):
+        """One commit: the copper goes into the board text (KiCad would assign the uuids)."""
+        from waymark.copper import insert_copper
+        from waymark.live import busy_retry
+        from waymark.boardtext import BoardText
+
+        def f():
+            self._maybe_busy('begin_commit')
+            copper = BoardText(self.text).copper
+            routes = [{'net': t['net'], 'name': 'x', 'tracks': [t], 'vias': []} for t in tracks] + \
+                     [{'net': v['net'], 'name': 'x', 'tracks': [], 'vias': [v]} for v in vias]
+            self.text, made = insert_copper(self.text, routes, copper)
+            self.commits.append(message)
+            return [{'kind': m['kind'], 'uuid': m['uuid']} for m in made]
+        return busy_retry(f, sleep=lambda s: None)
+
+    def remove(self, uuids, message):
+        from waymark.copper import remove_uuids
+        from waymark.live import busy_retry
+
+        def f():
+            self._maybe_busy('begin_commit')
+            self.text, _ = remove_uuids(self.text, uuids)
+            self.commits.append(message)
+        return busy_retry(f, sleep=lambda s: None)
+
+    def refill_zones(self):
+        """KiCad's Fill All Zones: one commit; the fills change the board text (here: whitespace)."""
+        from waymark.live import busy_retry
+
+        def f():
+            self._maybe_busy('refill_zones')
+            self.text = self.text.replace('(kicad_pcb', '(kicad_pcb ', 1)
+            self.commits.append('Fill Zone(s)')
+        return busy_retry(f, sleep=lambda s: None)
+
+    def clear_selection(self):
+        from waymark.live import busy_retry
+
+        def f():
+            self._maybe_busy('clear_selection')
+            self.selection = []
+        return busy_retry(f, sleep=lambda s: None)
+
+
+class FakeDrc:
+    def __init__(self, result):
+        self.result, self.calls = result, 0
+
+    def __call__(self, pcb, out_json):
+        assert Path(pcb).exists()
+        self.calls += 1
+        Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_json).write_text(json.dumps(self.result))
+        return copy.deepcopy(self.result), 1.5
+
+
+@pytest.fixture
+def project(tmp_path):
+    """A project folder holding the fixture board, as KiCad would have it open."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    for ext in ('.kicad_pcb', '.kicad_pro'):
+        shutil.copyfile(DATA / f'{STEM}{ext}', proj / f'{STEM}{ext}')
+    return proj / f'{STEM}.kicad_pcb'
+
+
+@pytest.fixture
+def drc_result():
+    return json.loads((DATA / 'drc_refill.json').read_text())
+
+
+@pytest.fixture
+def server(project, tmp_path, drc_result):
+    live = FakeLive(project, project.read_text())
+    w = Waymark(live=live, run_root=tmp_path / 'runs', drc_runner=FakeDrc(drc_result), frozen=[], sleep=lambda s: None)
+    w.board = str(project.resolve())
+    return w
