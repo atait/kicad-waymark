@@ -16,9 +16,14 @@ The engine routes one connection at a time, shortest first. It never moves parts
 - **Start routing in a fresh session** if this one already carries schematic or placement history. Write a short
   hand-off (board, rules, open groups, decisions so far) and start from that. Every turn re-reads the context.
 - **Keep a routing journal** next to the board: groups done, decisions, CHOICEs taken, open problems.
-- **Check net classes against the board's tightest gaps.** A Power width that can't pass between header pins or
-  fine-pitch pads will produce detours and via forests. Propose the fix to the human (a Board Setup edit) before
-  routing those nets.
+- **Run `diagnose` on the open connections first** (seconds, read-only). It predicts what used to take failed
+  dry runs to find:
+  - `bus_order`: reversed or crossing buses, and pins that look interchangeable (needs confirmation);
+  - `escape`: pads with one way out or none, and neighbours sharing their only one (mutual walls);
+  - `netclass_fit`: a class too wide for the gaps it must pass (a Power width between header pins), naming the
+    pattern that set it.
+  Take its `human` findings to the human (pin swaps, net-class edits), give `Konnect` ones to placement, and
+  order the routing by the `Waymark` ones (pads with one escape first).
 
 ## Order of work
 
@@ -50,7 +55,8 @@ engine doesn't have.
    - `space`: add a landmark, allow another layer, or look upstream (below).
 3. **Review the plan, not just the status.** REACHED means legal, not good. Render it
    (`render(region={plan: "last"}, image=true)`: the plan over the dimmed board): walls round a chip's other pins,
-   detours, stubs and via forests are common. Drop the bad ones.
+   detours, stubs and via forests are common. `diagnose(checks=["impact"], plan=[check ids])` lists the open
+   connections the plan would cut off or lengthen. Drop the bad ones.
 4. **Commit what you approved:** `commit_copper(check_id=[…])` commits exactly those planned routes, one undo
    step per call. Commit nothing you haven't looked at.
 5. **Copper the engine won't build** (nested buses, via fields, plane fanout): design it yourself, `check_copper`,
@@ -62,7 +68,7 @@ engine doesn't have.
 ## When a route is bad, look upstream
 
 A long detour, several vias, or two connections that wall each other in whichever goes first usually means the
-problem is not the route. Check, in order:
+problem is not the route. `diagnose` (scoped to the `parts` or `nets` involved) gives the numbers. Check, in order:
 - **Placement:** a part facing against the flow, a pad on the wrong side, passives packed against a pin row. A
   small move or rotation (Konnect `set_component_placements` / `rotate_component`, then `score_placement`) often
   replaces many vias. A 2-pad part rotated 180° is a free pin swap.

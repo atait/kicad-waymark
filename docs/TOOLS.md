@@ -1,7 +1,7 @@
 # Waymark tool contract
 
-**Version 1.1** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: eleven tools that
-read, query, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
+**Version 1.1** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: twelve tools that
+read, query, diagnose, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
 
 **Units.** mm, in KiCad board coordinates (y points down); angles in degrees. Coordinates to 1 nm (6 decimals).
 Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
@@ -20,6 +20,7 @@ Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
 | `highlight` | read | Selects existing items in the editor for the human, until the next call | No: a selection, not undo-tracked |
 | `snapshot_to_disk` | read | Writes the live board to a scratch file for the agent's own scripts | No |
 | `query` | read | Pads, tracks, vias, zones and parts near a point, in a rectangle, or of one part | No |
+| `diagnose` | read | Checks before any search: crossing buses, walled-in pads, net classes too wide for their gaps, what a plan would block | No |
 | `check_copper` | check | octiroute's exact checker plus a refill DRC on copper the agent designed | No (temp copy) |
 | `route_batch` | routing | Plans connections in order; commits each REACHED route as its own undo step | Yes: one undo step per route |
 | `commit_copper` | edit | Commits agent-designed copper that passes `check_copper` | Yes: one undo step |
@@ -327,6 +328,36 @@ board, exact shapes. Give exactly one of `near`, `region`, `part`.
 - footprint: `ref`, `x`, `y`, `angle`, `side` (`F` \| `B`), `locked`, `uuid` (and `pads`, for `part`).
 
 **Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (not exactly one of near/region/part, unknown part, layer or net).
+
+### 2.11 `diagnose`
+
+**Purpose.** Cheap, read-only checks that predict the failures a search finds the slow way: a reversed bus, a pad
+with no way out, a net class too wide for the gaps it must use, a plan that walls in connections still open.
+Seconds on a large board; it never changes anything.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `checks` | [`bus_order` \| `escape` \| `netclass_fit` \| `impact`] | all but `impact`; with `plan`, all | |
+| `plan` | string \| [string] | none | For `impact`: check ids (`c<n>`, from `check_copper` or a dry run) or `"last"` |
+| `nets` \| `parts` \| `region` {`x1`, `y1`, `x2`, `y2`} | | all open connections | The scope: connections of these nets, with an end on these parts, or with an end in the rectangle. At most one |
+| `limit` | int | 30 | Findings listed, most severe first; `truncated` when more |
+
+**Returns:** `findings` [finding], `counts` {"check/kind": n}, `seconds` {per check, `setup`, `impact_grid`,
+`total`}, `checks`, `scope` {`connections`, `pads`, `nets`, `layers` (the signal layers used: copper layers less
+than half covered by zones), `impact_connections_tried`}.
+
+**Finding:** `check`, `kind`, `severity` (`high` \| `medium` \| `low`), `parts`, `pads`, `region` {x1…y2},
+`evidence` (numbers, below), `suggestion` {`who` (`human` \| `Konnect` \| `Waymark`), `text`}.
+
+| Check | Kinds | How | Evidence |
+|---|---|---|---|
+| `bus_order` | `crossing_bus` | Open connections grouped by the part on one side and the part, or tight group of parts, on the other (far parts closer to each other than half their distance from this one; parts with a single net dropped when others have two or more); 3+ nets. Each side's pads are ordered across the bus (perpendicular to the line between the two sides' centres); pairs ordered differently are crossings. When every pad on one side has a pin function of one interchangeable family (GPIO*n*/GP*n*/IO*n*/P*Xn*; ESD channels D*n*±/CH*n*; ADC*n*/AIN*n*; a trailing `_<pad number>` ignored), the nets could be reassigned to remove every crossing: said, marked `needs_confirmation` | `nets`, `crossings`, `max_crossings`, `order_a`, `order_b`, `side_a`, `side_b`, `distance_mm`, `swappable_a`/`_b` {`family`, `functions`, `crossings_after_swap`, `needs_confirmation`} |
+| `escape` | `no_escape`, `one_escape`, `shared_escape` | For each open pad, a stub at the net's width from the pad's centre out past its copper (by 2 × (width + clearance), at least 0.6 mm) in each of the 8 octilinear directions, on its signal layers, checked exactly (pairwise clearances, edge, holes); then whether a via of the net's class fits at the stub's end. `shared_escape`: two open pads of different nets within 2.5 mm whose only way out is the same direction, where the corridor past their stubs is narrower than two tracks need | `free_directions`, `width`, `clearance`, `layers`, `blocked_by` [refs], `via_at_end` (`fits`, or {ref, gap, need}); `shared_escape`: `direction`, `corridor_mm`, `two_tracks_need_mm`; `swappable` / `swappable_with` when the pins look interchangeable |
+| `netclass_fit` | `pad_exit`, `gap`, `via` | Only nets wider than the narrowest class (width + 2 × clearance, then via). `pad_exit`: the net leaves one of its open pads one way or none at its class, more at the narrowest class. `gap`: on the straight line between an open connection's ends, the gaps between pairs of other pins it passes between (centres within 3 mm, on a signal layer): those its class can't pass but the narrowest class can (2 or more, or all of them). `via`: no class via fits at any exit, a narrowest-class via does | `net`, `class`, `class_from` (the pattern or assignment that gave the class), `width`, `clearance`, `exits`/`narrow_exits`; `gates_on_path`, `gates_too_narrow`, `example`, `gap_mm`, `needs_mm`, `narrow_needs_mm`; `via`, `narrow_via` |
+| `impact` | `cut`, `lengthened` | A coarse grid (0.5 mm) of the board's signal layers: a cell is taken by the copper of any net it lies within half the narrowest width plus its clearance of. For each open connection not of a plan net whose window (its ends' box grown by max(5 mm, 0.3 × its length)) meets the plan: the shortest path (8 directions, vias 1.5 mm) from its ends' exact escape stubs, before and with the plan's copper; a stub the plan comes too close to is closed. `cut`: a path before, none after (within the window); `lengthened`: more than 20 % and 2 mm longer | `net`, `before_mm`, `after_mm`, `ratio`, `window_mm`, `plan` |
+
+**Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (impact without plan, an unknown check id, net or part, more
+than one scope).
 
 ---
 
@@ -659,5 +690,6 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
 - `commit_copper` and `route_batch`: created uuids only with `detail: "ids"` (or `full`); an unchanged check
   block is not repeated; `route_batch` returns `route_ids`.
 - New tool `query` (§2.10).
+- New tool `diagnose` (§2.11): bus_order, escape, netclass_fit, impact.
 - `route_batch` keeps the whole call (planning, DRC, commits) under `time_budget_s`, now 110 s by default, starts
   a connection only if its budget fits, and estimates what the `NOT_TRIED` rest need.

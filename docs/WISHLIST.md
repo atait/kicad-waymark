@@ -1,0 +1,42 @@
+# Waymark wishlist
+
+Features considered while building `diagnose` (TOOLS.md §2.11) from the helmut_mainboard routing journal, and left
+for later. Each would extend a check that exists now rather than add a tool.
+
+## Congestion and channel capacity
+
+`escape` looks at one pad and its neighbour; `impact` at one plan. Neither says how many tracks a region still
+has room for. A capacity map would: split the board into channels (between parts, between pin rows, under bodies),
+count the tracks each can still take at the classes that need it, and compare with the open connections whose
+straight paths (or coarse paths) use it. Overbooked channels are where `order` refusals and mutual walls come
+from. Report them before routing, ranked by how far over they are, with the connections that compete.
+
+## Richer swap analysis
+
+`bus_order` and `escape` name pins that look interchangeable from their pin functions alone, marked "needs
+confirmation". Next:
+- **Declared swap groups.** Let the human declare groups (symbol pin swap groups, a list in the request) and use
+  them as confirmed: no "needs confirmation", and swaps across a whole part (an MCU's GPIO bank, an ESD array's
+  channels, a connector's spare pins).
+- **Without declared groups.** Also look at pin types (bidirectional vs power), unit swaps of multi-unit symbols
+  (op-amp halves, gate packages) and differential pairs (swap both together, keep polarity unless the part allows
+  inversion).
+- **Score a proposed swap.** Re-run `bus_order` and `escape` on the swapped netlist and report the crossings and
+  walls it removes, and the coarse length it saves, so the human sees the gain before the schematic edit.
+
+## Placement hints
+
+The journal's biggest wins were part moves and rotations. Cheap hints:
+- **Part orientation.** For each part with open connections, the rotation (0/90/180/270) that minimises its
+  connections' crossings and total straight length, with the gain.
+- **2-pad rotation.** A 2-pad part rotated 180° swaps its pads for free; report each one whose rotation removes a
+  crossing or opens an escape (R57 on helmut).
+- **Passives packed against a pin row.** Flag parts within a route's clearance of a fine-pitch row whose pins still
+  have open connections that must leave through them (U5's SPI pins on helmut).
+
+## Topology suggestions per net
+
+For a multi-pin net, suggest a topology before routing: a chain where the pads line up, a star around a hub
+(a regulator's output, a connector pin), a trunk with tees where the pads lie along a corridor, and a Steiner
+tree otherwise, with each option's estimated length and the corridors it uses. `route_batch` with `topology`
+then builds the pick.

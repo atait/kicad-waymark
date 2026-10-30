@@ -660,7 +660,8 @@ def route_batch(ctx):
 
     # ---- the pane: the batch's copper over the live board
     pane, png = _pane(ctx, results)
-    run.last_copper = {'routes': [{'tracks': r['tracks'], 'vias': r['vias']} for r in results if r['tracks']],
+    run.last_copper = {'routes': [{'net': r['net'], 'name': r['name'], 'tracks': r['tracks'], 'vias': r['vias']}
+                                  for r in results if r['tracks']],
                        'check_id': f'batch (call {ctx.call})', 'ok_copper': not any(r['status'] == 'BLOCKED' for r in results),
                        'problems_at': [(pr['at']['x'], pr['at']['y']) for r in results for pr in r['problems'] + ((r['drc'] or {}).get('new') or [])
                                        if pr.get('at')]}

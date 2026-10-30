@@ -15,7 +15,7 @@ from waymark.live import busy_retry, AsBusy, guard_write
 from conftest import DATA, STEM
 
 TOOL_NAMES = ['board_status', 'get_selection', 'highlight', 'render', 'route_batch', 'check_copper', 'commit_copper',
-              'rip_up', 'refill_zones', 'snapshot_to_disk', 'query']
+              'rip_up', 'refill_zones', 'snapshot_to_disk', 'query', 'diagnose']
 ENVELOPE_KEYS = ['contract', 'server', 'tool', 'ok', 'error', 'partial', 'summary', 'board', 'board_changed',
                  'changes', 'progress', 'truncated']
 PROGRESS_KEYS = ['open_problems', 'start', 'best']
