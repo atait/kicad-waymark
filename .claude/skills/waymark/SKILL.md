@@ -34,10 +34,13 @@ engine doesn't have.
 
 ## The loop: plan, check, commit
 
-1. **Look.** `board_status(nets=…)` and `render(region=…, nets=…)` cropped to the area you care about.
-2. **Plan without writing.** `route_batch(dry_run=true)` on 3–6 long connections, or more short ones (bigger
-   batches hit the 120 s call limit and leave connections NOT_TRIED). Set `time_budget_s` on each connection; the
-   call-level budget only caps the whole call. Read every BLOCKED `cause`:
+1. **Look.** `board_status(nets=…)` and `render(region=…, nets=…, image=true)` cropped to the area you care
+   about. `board_status` gives rules and capabilities only with `sections`; render returns the picture only with
+   `image: true` (the human's viewer pane always gets it).
+2. **Plan without writing.** `route_batch(dry_run=true)` on 3–6 long connections, or more short ones. Set
+   `time_budget_s` on each connection; the call-level budget covers the whole call, and the batch stops starting
+   connections before it runs out: the NOT_TRIED rest come with an estimate, so send them in the next call. Read
+   every BLOCKED `cause`:
    - `order`: the refusal names the route in the way: reorder, or rip it up;
    - `landmark`: move that landmark out of the other item's clearance;
    - `endpoint` / `layers`: check the pad, the allowed layers, and the width (fine-pitch pads need a narrower
@@ -45,8 +48,9 @@ engine doesn't have.
    - `budget`: raise that connection's `time_budget_s`, or add landmarks;
    - `mask_aperture` / `drc`: read the problem and move the copper;
    - `space`: add a landmark, allow another layer, or look upstream (below).
-3. **Review the plan, not just the status.** REACHED means legal, not good. Render it: walls round a chip's other
-   pins, detours, stubs and via forests are common. Drop the bad ones.
+3. **Review the plan, not just the status.** REACHED means legal, not good. Render it
+   (`render(region={plan: "last"}, image=true)`: the plan over the dimmed board): walls round a chip's other pins,
+   detours, stubs and via forests are common. Drop the bad ones.
 4. **Commit what you approved:** `commit_copper(check_id=[…])` commits exactly those planned routes, one undo
    step per call. Commit nothing you haven't looked at.
 5. **Copper the engine won't build** (nested buses, via fields, plane fanout): design it yourself, `check_copper`,

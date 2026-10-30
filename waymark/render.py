@@ -14,7 +14,8 @@ from octiroute import kid
 
 LAYER_COLORS = {'F.Cu': '#c8102e', 'B.Cu': '#1f5fbf', 'In1.Cu': '#2e8b57', 'In2.Cu': '#d48a00',
                 'In3.Cu': '#8e44ad', 'In4.Cu': '#16a085', 'In5.Cu': '#b9770e', 'In6.Cu': '#5d6d7e'}
-MAX_PX = 2000
+MAX_PX = 2000                      # the viewer pane's renders
+AGENT_PX = 1000                    # render's default, for an image the agent reads
 MARGIN = (64, 16, 34, 40)          # left, right, top, bottom, in px (axes ticks and title)
 
 
@@ -37,10 +38,11 @@ def board_bounds(octi, margin=1.0):
     return {'x1': round(x1 - margin, 3), 'y1': round(y1 - margin, 3), 'x2': round(x2 + margin, 3), 'y2': round(y2 + margin, 3)}
 
 
-def render(octi, region, layers, nets, out_png, px_per_mm=None, title='', ratsnest=(), overlay=None):
+def render(octi, region, layers, nets, out_png, px_per_mm=None, title='', ratsnest=(), overlay=None, max_px=MAX_PX,
+           dim=False):
     """Draw `region` {x1, y1, x2, y2} of the board, with `ratsnest` [((x, y), (x, y))] as thin lines, and
     `overlay` {routes [{tracks, vias}], problems_at [(x, y)]}: proposed copper, outlined in black, with its
-    problems marked.
+    problems marked. dim: the board's own copper faint, so the overlay stands out. The image fits max_px.
     Returns (size_px [w, h], seconds)."""
     import matplotlib
     matplotlib.use('Agg')
@@ -51,7 +53,7 @@ def render(octi, region, layers, nets, out_png, px_per_mm=None, title='', ratsne
     t0 = time.perf_counter()
     x1, y1, x2, y2 = region['x1'], region['y1'], region['x2'], region['y2']
     w_mm, h_mm = x2 - x1, y2 - y1
-    room_w, room_h = MAX_PX - MARGIN[0] - MARGIN[1], MAX_PX - MARGIN[2] - MARGIN[3]
+    room_w, room_h = max_px - MARGIN[0] - MARGIN[1], max_px - MARGIN[2] - MARGIN[3]
     ppm = px_per_mm or min(room_w / w_mm, room_h / h_mm)
     ppm = min(ppm, 2 * MAX_PX / max(w_mm, h_mm))         # an explicit px_per_mm is capped at 4000 px
     pw, ph = max(1, round(w_mm * ppm)), max(1, round(h_mm * ppm))
@@ -65,6 +67,8 @@ def render(octi, region, layers, nets, out_png, px_per_mm=None, title='', ratsne
         return b[2] >= x1 and b[0] <= x2 and b[3] >= y1 and b[1] <= y2
 
     def alpha_for(net, base):
+        if dim and net not in emph:
+            return base * 0.22
         return base if not emph or net in emph else base * 0.25
 
     # zone fills, faint (the live board's fills, as last filled in the editor)

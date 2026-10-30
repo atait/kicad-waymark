@@ -14,8 +14,8 @@ Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
 
 | Tool | Group | Purpose | Writes to the board |
 |---|---|---|---|
-| `board_status` | read | Open connections by net, open problems, new DRC problems, rules, capabilities | No (DRC on a temp copy) |
-| `render` | read | PNG of a board region with the last checked copper overlaid; refreshes the viewer pane | No |
+| `board_status` | read | Open connections, open problems, the DRC difference since the session start; rules, capabilities and routes on request | No (DRC on a temp copy) |
+| `render` | read | PNG of a board region (or a plan's extent) with the last checked copper overlaid, to a file and the viewer pane; the image only on request | No |
 | `get_selection` | read | The items the human has selected in KiCad, as references | No |
 | `highlight` | read | Selects existing items in the editor for the human, until the next call | No: a selection, not undo-tracked |
 | `snapshot_to_disk` | read | Writes the live board to a scratch file for the agent's own scripts | No |
@@ -68,45 +68,47 @@ board, starts a new record.
 
 ### 2.1 `board_status`
 
-**Purpose.** What is still open, what is wrong, and what the engine models. A refill DRC on a temp copy; never saves.
+**Purpose.** What is still open, and what changed in DRC since the session started. A refill DRC on a temp copy
+(reused while the board is unchanged); never saves.
 
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
 | `board` | string | required | |
-| `nets` | [string] | all | Limits the reply to these nets |
-| `detail` | `brief` \| `summary` \| `full` | `brief` | Below |
+| `nets` | [string] | all | Limits the reply to these nets, and lists every one of their connections |
+| `sections` | [`open` \| `drc` \| `rules` \| `capabilities` \| `routes`] | [`open`, `drc`] | What to include |
+| `detail` | `brief` \| `full` | `brief` | `brief`: lines; `full`: JSON objects, nothing summarised |
 
-**Returns**, every detail: `open_problems` {`now`, `unconnected`, `new_drc_errors`, `start`, `best`} (§4.3),
-`kicad` (which KiCad, version and socket), `drc_seconds`, `drc_reused_from_call` (set when the DRC was reused
-because the board is unchanged), `detail`.
-- `brief`: `classes` (one line per netclass), `nets` (one line per net with open connections: `"/DIS [Default]:
-  2 open, 0 done"`), `open` (one line per open connection: pads, positions, layers, distance), `new_drc` (one
-  line per new DRC problem).
-- `summary` / `full`: `unconnected` [{`net`, `from` {`pad`, `x`, `y`, `layers`}, `to` {…}, `distance_mm`,
-  `net_class`}] (a zone island gives `pad: null`), `by_net` [{`net`, `open`, `done`, `net_class`, `width`,
-  `clearance`, `via` [d, drill], `frozen`}], `new_drc` [problem], `rules` {`netclasses` [{`name`, `width`,
-  `clearance`, `via`, `nets`}], `board` {`min_clearance`, `edge`, `hole`, `hole_to_hole`}}, `capabilities`
-  (§3.8), `frozen` {`nets`, `locked_items`}, `routes` [{`route_id`, `name`, `nets`, `items`}]. `full` adds every
-  net and `drc_problems` (every DRC problem, new or not).
+**Returns**, always: `open_problems` {`now`, `unconnected`, `new_drc_errors`, `start`, `best`} (§4.3), `kicad`
+(which KiCad, version and socket), `drc_seconds`, `drc_reused_from_call`, `detail`, `sections`. Then per section:
+
+| Section | `brief` | `full` |
+|---|---|---|
+| `open` | Up to 40 open connections (or any number with `nets`): `open`, a line each (`"/DIS: U1.7 (120.475, 109.365 F.Cu) -> R2.1 (…), 5.03 mm"`). More, without `nets`: `nets`, a line per net with the most open (`"GND [Power]: 85 open, 2 done; shortest U1.3 -> C4.2 1.2 mm"`), the rest by name and count in one line; `open_summarised` says which | `unconnected` [{`net`, `from` {`pad`, `x`, `y`, `layers`}, `to` {…}, `distance_mm`, `net_class`}] (a zone island gives `pad: null`), `by_net` [{`net`, `open`, `done`, `net_class`, `width`, `clearance`, `via` [d, drill], `frozen`}] |
+| `drc` | `drc`: the difference against the session's first DRC (§4.3), as lines: each new routing-relevant problem in full; then one line of counts each for new other problems, problems unchanged since the start, and problems resolved since | `new_drc` [problem], `drc_problems` (every counted problem, new or not), `drc_resolved` [problem] |
+| `rules` | `rules`: a line per netclass and one for the board minimums, locked items and frozen nets | `rules` {`netclasses` [{`name`, `width`, `clearance`, `via`, `nets`}], `board` {`min_clearance`, `edge`, `hole`, `hole_to_hole`}}, `frozen` {`nets`, `locked_items`} |
+| `capabilities` | `capabilities` (§3.8) | the same |
+| `routes` | `routes`: a line per committed route (`"r3 U1.3 -> C4.2 (GND; 4 items)"`) | `routes` [{`route_id`, `name`, `nets`, `items`}] |
 
 **Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (unknown net), `TIMEOUT` (the DRC took over 60 s).
 
 ### 2.2 `render`
 
-**Purpose.** A picture for the agent and a preview pane for the human of copper that may not exist on the board yet.
+**Purpose.** A picture of copper that may not exist on the board yet: written to a PNG and to the human's viewer
+pane; returned to the agent only when asked.
 
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
-| `region` | {`x1`, `y1`, `x2`, `y2`} \| {`around`: pad ref or uuid, `margin`} | whole board | `margin` default 3 mm |
+| `region` | {`x1`, `y1`, `x2`, `y2`} \| {`around`: pad ref or uuid, `margin`} \| {`plan`: `"last"` or a check id, `margin`} | whole board | `around`: margin default 3 mm. `plan`: the extent of that plan's copper (the last check or batch, or a `c<n>`), margin default 2 mm, drawn over the dimmed board |
 | `layers` | [string] | all copper | Drawn overlaid, one colour per layer |
 | `nets` | [string] | none | Emphasised; others dimmed |
 | `overlay` | `last` \| `none` | `last` | The copper of the last `check_copper` or `route_batch`, outlined, problems marked x |
-| `image` | bool | true | false: only the path |
-| `px_per_mm` | number | fits 2000 px | |
+| `image` | bool | false | true: the PNG comes back as image content, fitted to 1000 px |
+| `px_per_mm` | number | fits 1000 px (image) or 2000 px (pane only) | |
 
-**Returns:** `png_path`, `pane_updated`, `region`, `layers`, `overlay`, `size_px`, `ratsnest` (open connections
-drawn dashed, from the last DRC of this board), `seconds`; the PNG as image content.
-**Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (empty region, unknown layer or net).
+**Returns:** `png_path`, `pane_updated`, `region`, `layers`, `overlay` (`last`, `plan` or `none`), `size_px`,
+`ratsnest` (open connections drawn dashed, from the last DRC of this board), `seconds`; with `image: true`, the
+PNG as image content.
+**Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (empty region, unknown layer, net or plan).
 
 ### 2.3 `check_copper`
 
@@ -168,8 +170,8 @@ earlier ones as obstacles, and commits each REACHED route as its own undo step.
 | `stop_at_first` | `never` \| `blocked` | `never` | `blocked`: after the first connection that isn't REACHED or CHOICE, the rest are NOT_TRIED |
 | `on_choice` | `hold` \| `use_default` | `hold` | §4.4 |
 | `max_holds` | int | 3 | At most this many CHOICE holds per call (§4.4) |
-| `time_budget_s` | number | 120 | The whole call; at most 300 |
-| `detail` | `brief` \| `full` | `brief` | `brief`: one line per connection (`lines`); `full`: every route result (`connections`) |
+| `time_budget_s` | number | 110 | The whole call, planning, DRC and commits together (§2.5 step 0); at most 300. The default keeps the call under the client's ~120 s tool-call limit |
+| `detail` | `brief` \| `ids` \| `full` | `brief` | `brief`: one line per connection (`lines`); `ids`: also `created` {route_id: {`tracks`, `vias`} [uuid]}; `full`: every route result (`connections`), with its created uuids |
 
 Connection fields:
 
@@ -189,6 +191,10 @@ Connection fields:
 | `time_budget_s` | number | 10 | Per connection; at most 60 |
 
 **Behaviour**
+0. Time. The call keeps time for its DRC (up to two, estimated from this board's earlier ones), commits and pane
+   out of `time_budget_s`, and plans in the rest. A connection is started only if its own `time_budget_s` (plus
+   the 2 s via-free try) fits what is left; the first always starts. From the first that doesn't fit, the rest
+   are `NOT_TRIED`, the reason is in `notes`, and `not_tried_estimate` says what they need.
 1. Plan each connection in order with octiroute. Copper planned earlier in the call is an obstacle, and a
    refusal names it as `planned` with its `route`.
 2. Run the exact checker on each plan. A plan the engine flags itself is BLOCKED `check_failed` and isn't
@@ -210,7 +216,9 @@ input in order; counts `committed`, `undo_steps`, `choices`, `choices_past_cap`,
 `not_tried`; `drc` {`runs`, `seconds`}; `open_problems` {`before`, `after`, `after_source` (`measured`, or
 `projected` when both DRCs were used and the committed copper differs from the last DRC's)}; `seconds`;
 `dry_run`; `verified` {`ok`, `mismatches`} (null when nothing was committed); `notes`; `pour_islands`;
-`pane_updated`, `png_path`; what the commits closed (§4.15): `closed`, `closes`, `closes_verified`.
+`pane_updated`, `png_path`; what the commits closed (§4.15): `closed`, `closes`, `closes_verified`; `route_ids`
+(the committed routes, in order); `not_tried_estimate` (null, or {`connections`, `typical_s` (at this call's
+median pace), `at_most_s` (their budgets), `calls` (how many more calls of this budget)}); `detail`.
 
 Every REACHED or CHOICE route that wasn't committed (a dry run, a hold, a busy editor) carries a `check_id`, and
 a CHOICE's via-free side has its own (`via_free.check_id`): `commit_copper(check_id)` commits exactly that copper
@@ -233,6 +241,7 @@ passes the check. The path for geometry the engine can't find: buses, nesting, v
 | `net`, `tracks`, `vias` | as `check_copper` | | Or `routes` (several nets, still one undo step) |
 | `check_id` | string \| [string] | none | Alone (no copper): commits exactly the copper of those checks, refused if the board changed since. With copper: if identical and the board unchanged, its DRC is reused |
 | `message` | string | `Waymark: copper <net>` | Undo text |
+| `detail` | `brief` \| `ids` \| `full` | `brief` | `brief`: `created` as counts; `ids`: as uuids; `full`: uuids and the whole `check` block always |
 
 **Behaviour.** Always re-runs the exact checker; re-runs the refill DRC unless `check_id` covers this exact
 copper on this exact board; commits only with no error-severity problem. New DRC warnings (e.g.
@@ -240,7 +249,9 @@ copper on this exact board; commits only with no error-severity problem. New DRC
 again on the new board before writing.
 
 **Returns:** `status` (`COMMITTED` \| `REFUSED`), `route_ids` (one per route), `created` {`tracks`, `vias`}
-[uuid], `undo_message`, `check` (as `check_copper`), `refusal` (null, or reason `check_failed` / `drc`, §3.4),
+(counts; uuids with `detail` `ids` or `full`), `undo_message`, `check` (as `check_copper`; when the commit's
+`check_id`s cover this exact copper and the new check found what they found, only {`check_id`, `ok_copper`,
+`same_as` [the ids], `drc_reused`}), `refusal` (null, or reason `check_failed` / `drc`, §3.4),
 `verified`, `pour_islands`, `open_problems` {`before`, `after`}, and what the commit closed (§4.15): `closed`
 {net: n}, `closes` [{`net`, `from`, `to`}], `closes_verified`.
 
@@ -480,8 +491,19 @@ below the board minimum), `tolerance_mm` (0.0001), `custom_rules` (`not modelled
 
 ### 4.3 Open problems and the DRC baseline
 - `open problems` = unconnected items + new DRC errors, from kicad-cli's refill DRC of the live board on a temp copy.
-- The first DRC on a board is the **baseline**. A DRC problem is new if it isn't in the baseline. A
-  `solder_mask_bridge` counts as new only when one of its items is copper this server created.
+- The first DRC on a board is the **baseline** (the session's start). A DRC problem is new if it isn't in the
+  baseline. A `solder_mask_bridge` counts as new only when one of its items is copper this server created.
+- `board_status` reports DRC as a difference against the baseline: new problems of the **routing-relevant
+  categories** in full, everything else as counts. Routing-relevant (KiCad's DRC type names):
+  `shorting_items`, `clearance`, `creepage`, `tracks_crossing`, `items_not_allowed`, `copper_edge_clearance`,
+  `zones_intersect`, `isolated_copper`, `starved_thermal`, `via_dangling`, `track_dangling`, `hole_clearance`,
+  `hole_to_hole`, `holes_co_located`, `connection_width`, `track_width`, `track_angle`, `track_segment_length`,
+  `annular_width`, `drill_out_of_range`, `via_diameter`, `padstack`, `microvia_drill_out_of_range`,
+  `net_conflict`, `copper_sliver`, `solder_mask_bridge`, `item_on_disabled_layer`, `length_out_of_range`,
+  `skew_out_of_range`, `too_many_vias`, `diff_pair_gap_out_of_range`, `diff_pair_uncoupled_length_too_long`,
+  `track_on_post_machined_layer`, `track_not_centered_on_via`, `tuning_profile_track_geometries`. Every other
+  category (silkscreen, text, courtyards, footprints and libraries, schematic parity, the outline) is counted
+  in one line. Open problems still count every new error, whatever its category.
 - A board-only DRC is reused while the board's fingerprint is unchanged (`drc_reused_from_call`); a check's DRC
   (board plus candidate copper) never is.
 - `route_batch`, `commit_copper` and `rip_up` report `open_problems` {before, after}; `check_copper` reports
@@ -604,3 +626,11 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
   projected count per net; route results carry `joined`.
 - Net classes and rules are re-read on every call, including KiCad's unsaved Board Setup (§4.14).
 - `rip_up` by `region` needs `nets` or `all: true`.
+- `board_status`: `sections` (default open and DRC); a long open list summarised by net; DRC as a difference
+  against the session start, routing categories in full and the rest counted (§4.3); `detail` `summary` removed
+  (`full` has the objects); the KiCad line left out of the summary (it is in `kicad`).
+- `render`: the image only with `image: true` (1000 px); `region.plan` crops to a plan over the dimmed board.
+- `commit_copper` and `route_batch`: created uuids only with `detail: "ids"` (or `full`); an unchanged check
+  block is not repeated; `route_batch` returns `route_ids`.
+- `route_batch` keeps the whole call (planning, DRC, commits) under `time_budget_s`, now 110 s by default, starts
+  a connection only if its budget fits, and estimates what the `NOT_TRIED` rest need.

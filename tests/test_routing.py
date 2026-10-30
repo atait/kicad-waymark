@@ -286,7 +286,8 @@ def test_route_batch_dry_run_plan_commits_by_check_id(server):
     assert r['status'] == 'REACHED' and r['check_id'] and server.live.commits == []
     env2, _ = call(server, 'commit_copper', check_id=r['check_id'])
     assert env2['status'] == 'COMMITTED' and len(env2['created']['tracks']) == len(r['tracks'])
-    assert env2['check']['drc']['ran'] is True            # the batch DRC held other plans: run it for this copper
+    assert env2['check']['drc_reused'] is None            # the batch DRC held other plans: run it for this copper
+    assert env2['check']['same_as'] == [r['check_id']]    # and it found what the dry run found: not repeated
 
 
 # ---------------------------------------------------------------------------- to "copper"
@@ -322,3 +323,24 @@ def test_node_budget_setting_replaces_wall_time(server, monkeypatch):
     server.node_budget = 2_000_000
     call(server, 'route_batch', dry_run=True, connections=[{'from': 'R3.2', 'to': 'D1.2', 'time_budget_s': 20}])
     assert seen[0]['node_budget'] == 4_000_000 and seen[0]['via_free_nodes'] == 400_000 and 'time_budget' not in seen[0]
+
+
+def test_route_batch_stops_starting_connections_near_the_call_limit(server, monkeypatch):
+    """Each connection takes 45 s (a fake clock): the second starts with 59 s left for planning, the third would
+    not fit, so it and the rest are NOT_TRIED with an estimate of the time they need; the call stays under 110 s."""
+    import octiroute
+    import waymark.tools.routing as R
+    now = [0.0]
+    real = octiroute.route_one
+
+    def slow(*a, **k):
+        now[0] += 45.0
+        return real(*a, **k)
+    monkeypatch.setattr(R.time, 'perf_counter', lambda: now[0])
+    monkeypatch.setattr(octiroute, 'route_one', slow)
+    env, _ = call(server, 'route_batch', connections=opens(server)[:4], dry_run=True, brief=True)
+    st = [ln.split(': ')[1].split(' ')[0] for ln in env['lines']]
+    assert st[2:] == ['NOT_TRIED', 'NOT_TRIED'] and env['seconds'] < 110
+    est = env['not_tried_estimate']
+    assert est['connections'] == 2 and est['at_most_s'] == 24 and est['calls'] == 1
+    assert 'the 2 not tried need about' in env['summary']

@@ -36,7 +36,7 @@ def test_commit_names_only_what_kicad_joins(server, drc_result):
     env, _ = call(server, 'commit_copper', **R2_R1)
     assert env['status'] == 'COMMITTED' and env['closed'] == {'/DIS': 1} and env['closes_verified']
     assert env['closes'] == [{'net': '/DIS', 'from': 'R2.1', 'to': 'R1.2'}]
-    assert 'closes 1 (/DIS 1): R2.1 -> R1.2' in env['summary'] and 'U1.7 -> R2.1' not in env['summary']
+    assert 'closes 1: R2.1 -> R1.2' in env['summary'] and 'U1.7 -> R2.1' not in env['summary']
 
 
 def test_a_commit_that_closes_nothing_claims_nothing(server, drc_result):

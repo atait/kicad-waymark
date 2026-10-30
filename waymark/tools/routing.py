@@ -25,7 +25,7 @@ from ..drc import new_violations, problem as drc_problem
 from ..envelope import WaymarkError
 from ..live import materialize
 from . import BOARD, Result, Tool, schema
-from .edit import BLOCKER_KEYS, REFUSAL_KEYS, _plural, _sig, register_plan
+from .edit import BLOCKER_KEYS, REFUSAL_KEYS, _plural, _sig, digest, register_plan
 from .read import measure
 
 NUM = {'type': 'number'}
@@ -61,9 +61,11 @@ CONNECTION = {'type': 'object', 'properties': {'from': ENDPOINT, 'to': TO_END, *
 DEFAULTS = {'type': 'object', 'additionalProperties': False,                      # the same fields, described once
             'properties': {k: {'type': 'array'} if k in ('landmarks', 'lanes') else         # items: checked merged
                            {kk: vv for kk, vv in v.items() if kk != 'description'} for k, v in FIELDS.items()}}
-CALL_BUDGET_S, CALL_BUDGET_MAX_S = 120, 300
-DETAIL = {'type': 'string', 'enum': ['brief', 'full'],
-          'description': 'brief (default): one line per connection; full: every route result with its copper.'}
+CALL_BUDGET_S, CALL_BUDGET_MAX_S = 110, 300         # the whole call, under the client's ~120 s tool-call limit
+VIA_FREE_S = 2.0                                     # the via-free attempt after a route with vias (§4.4)
+DETAIL = {'type': 'string', 'enum': ['brief', 'ids', 'full'],
+          'description': 'brief (default): a line per connection; ids: + created uuids by route; full: every route '
+                         'result with its copper.'}
 VIA_FREE_KEYS = {'layer': None, 'found': False, 'used': False, 'status': None, 'seconds': 0.0, 'budget_s': None,
                  'result': None, 'stopped_by': None, 'cost': None, 'length_mm': None, 'allowance': None,
                  'with_vias': None, 'pours_cut': [], 'route': None, 'check_id': None}
@@ -441,19 +443,30 @@ def route_batch(ctx):
     results, plans, flagged = [], {}, {}
     holds = 0
     stopped = None
+    # Time (§2.5 step 0): after planning come the DRC (up to two), the commits and the pane, so planning stops early
+    # enough for them; a connection starts only if its own budget fits what is left (the first always starts).
+    drc_s = (run.drc_seconds / run.drc_runs) if run.drc_runs else 5.0
+    reserve = min(2 * drc_s + 0.3 * len(conns) + 2.0, 0.3 * call_budget)
+    plan_by = call_budget - reserve
+    over, took = 1.0, []                               # how far a connection overran its budget; seconds each
     for i, c in enumerate(conns):
         net = _net_of(c, idx)
         r = _empty(i, c, net)
         results.append(r)
-        left = call_budget - (time.perf_counter() - t_call)
-        if stopped or left <= 0:
+        left = plan_by - (time.perf_counter() - t_call)
+        need = c.get('time_budget_s', 10.0) + VIA_FREE_S + over
+        if not stopped and (left <= 0 or (left < need and i > 0)):
+            stopped = (f'not started: the call budget ({call_budget:g} s, of which {reserve:.0f} s kept for the DRC and '
+                       f'commits) had {max(left, 0):.0f} s left for planning, and a connection needs up to its '
+                       'time_budget_s + via-free try')
+        if stopped:
             r['status'] = 'NOT_TRIED'
-            r['error'] = stopped or f'the call budget ({call_budget} s) ran out before this connection'
+            r['error'] = stopped
             continue
         if net is not None and net in ctx.frozen:
             r.update(status='ERROR', error=f'FROZEN: {net} is frozen (WAYMARK_FROZEN_NETS)')
             continue
-        budget = min(c.get('time_budget_s', 10.0), left)
+        budget = min(c.get('time_budget_s', 10.0), max(left, 1.0))
         cands = None
         try:
             if c['to'] == COPPER_TARGET:                     # the nearest copper of the net not joined to from
@@ -469,7 +482,10 @@ def route_batch(ctx):
         except ValueError as e:
             r.update(status='ERROR', error=str(e))
             continue
+        t_conn = time.perf_counter()
         res, _ = octiroute.route_one(board, spec, {}, None)
+        took.append(time.perf_counter() - t_conn)
+        over = max(over, took[-1] - budget - VIA_FREE_S)
         if cands is not None:
             st = res['tracks'][0] if res['tracks'] else None
             res['to_pad'] = None
@@ -655,7 +671,8 @@ def route_batch(ctx):
         if r['committed'] or r['status'] not in ('REACHED', 'CHOICE'):
             continue
         r['check_id'] = register_plan(run, ctx.key, ctx.call, [{'net': r['net'], 'name': r['name'], 'tracks': r['tracks'],
-                                                               'vias': r['vias']}], 'route_batch')
+                                                               'vias': r['vias']}], 'route_batch',
+                                      digest(r['problems'], r.get('warnings') or [], (r['drc'] or {}).get('new') or []))
         vf = r['via_free']
         if r['status'] == 'CHOICE' and vf and vf['route']:
             vf['check_id'] = register_plan(run, ctx.key, ctx.call, [{'net': r['net'], 'name': r['name'],
@@ -663,6 +680,15 @@ def route_batch(ctx):
                                                                     'vias': vf['route']['vias'] or []}], 'route_batch')
     islands = [i for r in results if r['committed'] or (dry and r['status'] == 'REACHED') for i in r['pour_islands']]
     counts = {s: sum(1 for r in results if r['status'] == s) for s in ('REACHED', 'CHOICE', 'BLOCKED', 'ERROR', 'NOT_TRIED')}
+    rest = [conns[r['connection']] for r in results if r['status'] == 'NOT_TRIED' and not r['error'].startswith('stop_at')]
+    if rest:
+        notes.append(next(r['error'] for r in results if r['status'] == 'NOT_TRIED' and not r['error'].startswith('stop_at')))
+    estimate = None
+    if rest:
+        typical = sorted(took)[len(took) // 2] if took else 10.0
+        worst = sum(c.get('time_budget_s', 10.0) + VIA_FREE_S for c in rest)
+        estimate = {'connections': len(rest), 'typical_s': round(min(typical * len(rest), worst), 1),
+                    'at_most_s': round(worst, 1), 'calls': max(1, math.ceil(worst / max(plan_by, 1.0)))}
     fields = {'connections': results, 'committed': len(committed), 'undo_steps': len(committed),
               'choices': counts['CHOICE'], 'choices_past_cap': sum(1 for r in results if r['choice'] == 'default_committed_at_cap'),
               'blocked': counts['BLOCKED'], 'errors': counts['ERROR'], 'not_tried': counts['NOT_TRIED'],
@@ -670,14 +696,17 @@ def route_batch(ctx):
               'open_problems': {'before': before, 'after': after, 'after_source': after_source},
               'closes': closes, 'closed': closed, 'closes_verified': named_ok,
               'seconds': round(time.perf_counter() - t_call, 2), 'dry_run': dry, 'verified': verified,
-              'notes': notes, 'pane_updated': pane, 'png_path': png, 'pour_islands': islands}
+              'notes': notes, 'pane_updated': pane, 'png_path': png, 'pour_islands': islands,
+              'not_tried_estimate': estimate}
     summary = _summary(results, fields, dry, busy)
-    if p.get('detail', 'brief') == 'brief':               # one line per connection; full on request
+    detail = p.get('detail', 'brief')
+    fields['route_ids'] = [results[i]['route_id'] for i in committed]
+    if detail == 'ids':                                    # the created uuids, by route
+        fields['created'] = {r['route_id']: r['created'] for r in results if r['committed']}
+    if detail != 'full':                                   # one line per connection; the objects with full
         fields = {k: v for k, v in fields.items() if k != 'connections'}
         fields['lines'] = [_line(r, dry) for r in results]
-        fields['detail'] = 'brief'
-    else:
-        fields['detail'] = 'full'
+    fields['detail'] = detail
     nets = tuple(sorted({r['net'] for r in results if r['net']}))
     if busy is not None:
         not_done = [r['name'] for r in results if r['status'] == 'REACHED' and not r['committed']]
@@ -714,6 +743,10 @@ def _summary(results, f, dry, busy):
         k = sum(1 for r in results if r['status'] == s)
         if k:
             parts.append(f'{k} {s}')
+    est = f.get('not_tried_estimate')
+    if est:
+        parts.append(f"the {est['connections']} not tried need about {est['typical_s']:g} s at this call's pace (at most "
+                     f"{est['at_most_s']:g} s): {_plural(est['calls'], 'more call')}")
     left = [(r['name'], i, ln) for r in results for i, ln in enumerate(r['lanes']) if ln['left'] and r['tracks']]
     for name, i, ln in left[:3]:
         parts.append(f"{name} left lane {i} (followed {ln['followed_mm']} of {ln['lane_mm']} mm)")
@@ -721,8 +754,10 @@ def _summary(results, f, dry, busy):
     tail = ''
     if not dry and f['committed']:
         tail = f"; open problems {op['before']} -> {op['after']}" + (' (projected)' if op['after_source'] == 'projected' else '')
-        if op['after_source'] == 'measured':
-            tail += closes_text(f['closes'], f['closed'], f['closes_verified'])
+        if op['after_source'] == 'measured':                # name only what isn't a committed route's own pair
+            own = {frozenset((r['from_pad'], r['to_pad'])) for r in results if r['committed']}
+            others = [c for c in f['closes'] if frozenset((c['from'], c['to'])) not in own]
+            tail += closes_text(others, f['closed'], f['closes_verified'] or len(others) < len(f['closes']))
     if busy is not None:
         tail += '; stopped committing: EDITOR_BUSY'
     tail += islands_text(f['pour_islands'])
@@ -759,6 +794,8 @@ def _line(r, dry):
     elif st == 'BLOCKED':
         ref = r['refusal']
         out = f"{head}: BLOCKED {ref['reason']}/{ref['cause']}: {ref['cause_text']}"
+    elif st == 'NOT_TRIED':
+        out = f"{head}: NOT_TRIED" + (' (stop_at_first)' if r['error'].startswith('stop_at') else ' (call time: see notes)')
     else:
         out = f"{head}: {st}: {r['error']}"
     warn = [w['kind'] for w in r.get('warnings') or []] + [d['kind'] for d in (r['drc'] or {}).get('new') or []

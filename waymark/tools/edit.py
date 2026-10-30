@@ -124,13 +124,14 @@ def run_check(ctx, routes, drc=True, reuse=None):
             measure(ctx)                                  # the first DRC is the baseline (§4.3)
         drc_block, open_if, now = _drc_with_copper(ctx, routes, cid)
     ok_copper = not any(p['severity'] == 'error' for p in problems + drc_block['new'])
+    problems_at = [(p['at']['x'], p['at']['y']) for p in problems + drc_block['new'] if p['at']]
     run.checks[cid] = {'fp': ctx.key, 'key': copper_key(routes), 'drc': drc_block if drc_block['ran'] else None,
+                       'problems_at': problems_at, 'digest': digest(problems, warnings, drc_block['new']),
                        'open_if': open_if, 'ok_copper': ok_copper, 'routes': routes, 'call': ctx.call,
                        'source': 'check_copper'}
     if open_if is not None and reuse is None:
         run.measure(open_if, source='projected')
-    run.last_copper = {'routes': routes, 'check_id': cid, 'ok_copper': ok_copper,
-                       'problems_at': [(p['at']['x'], p['at']['y']) for p in problems + drc_block['new'] if p['at']]}
+    run.last_copper = {'routes': routes, 'check_id': cid, 'ok_copper': ok_copper, 'problems_at': problems_at}
     notes = []
     if ctx.has_dru():
         notes.append('custom rules not modelled; the refill DRC judges')
@@ -142,6 +143,13 @@ def run_check(ctx, routes, drc=True, reuse=None):
             'problems': cap(problems, LIMITS['problems']),
             'warnings': cap(warnings, LIMITS['warnings']), 'drc': drc_block, 'open_problems_if_committed': open_if,
             'open_problems_now': now, 'notes': notes, 'fingerprint': ctx.fp}
+
+
+def digest(problems, warnings, drc_new):
+    """What a check found, by kind: commit_copper leaves out a check block that says the same as the one the
+    agent already read (the dry run's or check_copper's)."""
+    return [sorted(p['kind'] for p in problems if p['severity'] == 'error'), sorted(w['kind'] for w in warnings),
+            sorted(p['kind'] for p in drc_new)]
 
 
 def _verdict(check):
@@ -255,12 +263,13 @@ def copper_refusal(check, routes, idx):
 
 
 # ---------------------------------------------------------------------------- commit_copper
-def register_plan(run, fp, call, routes, source):
+def register_plan(run, fp, call, routes, source, found=None):
     """A check id for copper the engine planned but didn't commit (a CHOICE side, a dry-run plan), so
-    commit_copper can take it by id alone. Its DRC is not reused: the batch DRC held other plans too."""
+    commit_copper can take it by id alone. Its DRC is not reused: the batch DRC held other plans too.
+    found: the plan's digest (what the batch's checks found), or None when unknown."""
     cid = run.next_id('c', run.checks)
     run.checks[cid] = {'fp': fp, 'key': copper_key(routes), 'drc': None, 'open_if': None, 'ok_copper': True,
-                       'routes': routes, 'call': call, 'source': source}
+                       'routes': routes, 'call': call, 'source': source, 'digest': found}
     return cid
 
 
@@ -331,6 +340,13 @@ def commit_copper(ctx):
     label = _label(routes)
     note = (' (' + '; '.join(notes) + ')') if notes else ''
     empty = {'tracks': [], 'vias': []}
+    detail = p.get('detail', 'brief')
+    seen = [run.checks[i].get('digest') for i in ids if i in run.checks]
+    covered = by_id or (cid in run.checks and run.checks[cid]['key'] == key)    # the ids hold exactly this copper
+    same = (check['ok_copper'] and detail != 'full' and covered and seen and None not in seen and
+            [sorted(k for d in seen for k in d[j]) for j in range(3)] == run.checks[check['check_id']]['digest'])
+    shown_check = {'check_id': check['check_id'], 'ok_copper': True, 'same_as': ids,
+                   'drc_reused': check['drc']['reused']} if same else check
     if not check['ok_copper']:
         ref = copper_refusal(check, routes, ctx.index())
         summary = f'REFUSED {label}: {_plural(nt, "track")}, {_plural(nv, "via")}; {_verdict(check)}; nothing written{note}'
@@ -375,6 +391,8 @@ def commit_copper(ctx):
     created = {'tracks': [m['uuid'] for m in made if m['kind'] == 'track'],
                'vias': [m['uuid'] for m in made if m['kind'] == 'via']}
     closes, closed, verified = closes_of(m0.open, m1.open, nets, ctx.live_connected)
+    if detail == 'brief':
+        created = {'tracks': len(created['tracks']), 'vias': len(created['vias'])}
     summary = (f'committed {label}: {_plural(nt, "track")}, {_plural(nv, "via")} as {", ".join(route_ids)} '
                f'(1 undo step, "{message}")')
     summary += closes_text(closes, closed, verified)
@@ -384,7 +402,7 @@ def commit_copper(ctx):
         summary += f'; WARNING: {len(mismatches)} created item(s) differ from what was asked (see verified)'
     return Result(summary, {'status': 'COMMITTED', 'route_ids': route_ids, 'created': created, 'undo_message': message,
                             'closes': closes, 'closed': closed, 'closes_verified': verified,
-                            'pour_islands': check['pour_islands'], 'check': check, 'refusal': None,
+                            'pour_islands': check['pour_islands'], 'check': shown_check, 'refusal': None,
                             'verified': {'ok': not mismatches, 'mismatches': mismatches[:20]},
                             'open_problems': {'before': before, 'after': after}}, nets=tuple(nets))
 
@@ -758,7 +776,10 @@ TOOLS = [
                  'check_id': {'type': ['string', 'array'], 'items': {'type': 'string'},
                               'description': 'Alone: commits exactly that check\'s copper (refused if the board '
                                              'changed). With copper: reuses its DRC.'},
-                 'message': {'type': 'string', 'description': 'Undo text (default "Waymark: copper <net>").'}}),
+                 'message': {'type': 'string', 'description': 'Undo text (default "Waymark: copper <net>").'},
+                 'detail': {'type': 'string', 'enum': ['brief', 'ids', 'full'],
+                            'description': 'brief (default): route ids and counts; ids: + created uuids; full: + the '
+                                           'whole check.'}}),
          commit_copper),
     Tool('refill_zones',
          "Refills the live board's zones as one undo step (KiCad's own). EDITOR_BUSY: nothing refilled.",

@@ -123,12 +123,20 @@ def test_commit_copper_writes_one_commit_and_verifies(server):
     assert [r['route_id'] for r in env2['routes']] == ['r1'] and env2['routes'][0]['items'] == 7
 
 
+def test_commit_copper_brief_gives_ids_and_counts_and_no_repeated_check(server):
+    env, _ = call(server, 'check_copper', **LED_A)
+    env2, _ = call(server, 'commit_copper', check_id=env['check_id'], brief=True)
+    assert env2['status'] == 'COMMITTED' and env2['route_ids'] == ['r1'] and env2['created'] == {'tracks': 5, 'vias': 2}
+    assert env2['check'] == {'check_id': 'c2', 'ok_copper': True, 'same_as': ['c1'], 'drc_reused': 'c1'}
+    assert len(json.dumps(env2)) < 1500
+
+
 def test_commit_copper_reuses_the_checks_drc(server):
     drc = server.drc_runner
     env, _ = call(server, 'check_copper', **LED_A)
     assert drc.calls == 2                                 # the board alone, then with the copper
     env2, _ = call(server, 'commit_copper', **LED_A, check_id=env['check_id'])
-    assert env2['status'] == 'COMMITTED' and env2['check']['drc']['reused'] == 'c1'
+    assert env2['status'] == 'COMMITTED' and env2['check']['drc_reused'] == 'c1' and env2['check']['same_as'] == ['c1']
     assert drc.calls == 3                                 # only the measurement after the commit
 
 
@@ -144,7 +152,7 @@ def test_commit_copper_by_check_id_alone_commits_exactly_that_copper(server):
     env, _ = call(server, 'check_copper', **LED_A)
     assert env['ok_copper'] and 'commit_copper(check_id' in env['summary']
     env2, _ = call(server, 'commit_copper', check_id=env['check_id'])
-    assert env2['status'] == 'COMMITTED' and env2['check']['drc']['reused'] == env['check_id']
+    assert env2['status'] == 'COMMITTED' and env2['check']['drc_reused'] == env['check_id']
     assert len(env2['created']['tracks']) == 5 and len(env2['created']['vias']) == 2
     assert env2['verified']['ok'] and drc.calls == 3        # no repeat DRC: only the measurement after the commit
 
@@ -175,7 +183,7 @@ def test_commit_copper_several_check_ids_are_one_commit(server):
     b, _ = call(server, 'check_copper', **SHORT)
     env, _ = call(server, 'commit_copper', check_id=[a['check_id'], b['check_id']])
     assert env['status'] == 'COMMITTED' and len(env['route_ids']) == 2 and len(server.live.commits) == 1
-    assert env['check']['drc']['ran'] is True               # the two together were never DRC'd: run it
+    assert env['check']['drc_reused'] is None               # the two together were never DRC'd: run it
 
 
 def test_commit_copper_refused_writes_nothing(server):
@@ -398,7 +406,12 @@ def test_check_copper_refreshes_the_pane_and_render_overlays_it(server):
     env, _ = call(server, 'check_copper', **BAD, drc=False)
     assert env['pane_updated'] is True and pane.exists() and env['png_path'].endswith('.png')
     env, img = call(server, 'render', overlay='last', region={'around': 'J1.A5', 'margin': 2})
-    assert env['overlay'] == 'last' and img and "c1's copper" in env['summary']
+    assert env['overlay'] == 'last' and img is None and "c1's copper" in env['summary']   # the file only, by default
+    env, img = call(server, 'render', region={'plan': 'c1'}, image=True)
+    assert env['overlay'] == 'plan' and img and 'over the dimmed board' in env['summary'] and max(env['size_px']) <= 1000
+    assert env['region'] == {'x1': 104.48, 'y1': 107.5, 'x2': 108.48, 'y2': 112.3}
+    env, _ = call(server, 'render', region={'plan': 'c9'})
+    assert env['error']['code'] == 'BAD_INPUT'
 
 
 def test_render_overlay_with_nothing_checked(server):

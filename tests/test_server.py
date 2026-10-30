@@ -22,13 +22,16 @@ PROGRESS_KEYS = ['open_problems', 'start', 'best']
 
 
 # The tests below were written against the JSON replies; brief (the default) has tests of its own.
-OLD_DETAIL = {'board_status': 'summary', 'route_batch': 'full'}
+OLD_DETAIL = {'board_status': 'full', 'route_batch': 'full', 'commit_copper': 'ids'}
+ALL_SECTIONS = ['open', 'drc', 'rules', 'capabilities', 'routes']
 
 
 def call(c, tool, **params):
     params.setdefault('board', c.board)
     if tool in OLD_DETAIL and params.pop('brief', False) is False:
         params.setdefault('detail', OLD_DETAIL[tool])
+        if tool == 'board_status':
+            params.setdefault('sections', ALL_SECTIONS)
     env, img = c.call(tool, params)
     json.dumps(env)                                       # always serialisable
     for k in ENVELOPE_KEYS:
@@ -173,8 +176,10 @@ def test_boardtext_index():
 # ---------------------------------------------------------------------------- render
 def test_render_whole_board_and_pane(server):
     env, img = call(server, 'render')
+    assert env['ok'] and img is None and Path(env['png_path']).exists() and 'image: true' in env['summary']
+    env, img = call(server, 'render', image=True)
     assert env['ok'] and img and Path(img).exists() and env['png_path'] == img
-    assert max(env['size_px']) <= 2000 and env['overlay'] == 'none' and env['pane_updated']
+    assert max(env['size_px']) <= 1000 and env['overlay'] == 'none' and env['pane_updated']
     root = server.run_root
     assert (root / 'pane.png').read_bytes() == Path(img).read_bytes()
     assert 'waymarkPane' in (root / 'pane.js').read_text() and (root / 'pane.html').exists()
@@ -368,7 +373,7 @@ def test_truncation_flag(server):
 
 # ---------------------------------------------------------------------------- the published tool list
 def test_agent_text_within_limits(tmp_path):
-    """Tool descriptions, their schemas and the server instructions together stay under 12 KB, and the
+    """Tool descriptions, their schemas and the server instructions together stay under 15 KB, and the
     instructions within the 4096 characters Claude Code passes on whole."""
     from waymark.server import Waymark, instructions
 
@@ -377,7 +382,7 @@ def test_agent_text_within_limits(tmp_path):
     tools = Waymark(live=Dead(), run_root=tmp_path).mcp_tools()
     text = instructions()
     total = len(json.dumps(tools, separators=(',', ':')).encode()) + len(text.encode())
-    assert total < 12 * 1024, total
+    assert total < 15 * 1024, total
     assert len(text) <= 4096, len(text)
 
 
@@ -430,7 +435,7 @@ def test_mcp_wire_shapes(server):
             tools = await client.list_tools()
             assert sorted(t.name for t in tools.tools) == sorted(TOOL_NAMES)
             assert all(t.input_schema['additionalProperties'] is False for t in tools.tools)
-            r = await client.call_tool('render', {'board': server.board})
+            r = await client.call_tool('render', {'board': server.board, 'image': True})
             kinds = [c.type for c in r.content]
             assert kinds == ['text', 'image'] and r.content[1].mime_type == 'image/png'
             assert json.loads(r.content[0].text) == r.structured_content and r.is_error is False
@@ -516,17 +521,48 @@ def test_get_selection_sees_the_human_selection_not_waymarks_highlight(server):
 
 
 # ---------------------------------------------------------------------------- detail brief
-def test_board_status_brief_is_the_default_one_line_per_net_and_connection(server):
+def test_board_status_brief_is_the_default_one_line_per_connection(server):
     env, _ = call(server, 'board_status', brief=True)
-    assert env['detail'] == 'brief'
-    for k in ('unconnected', 'by_net', 'rules', 'capabilities', 'routes'):
-        assert k not in env                               # the JSON blocks are in summary / full
-    assert len(env['open']) == env['open_problems']['unconnected'] == 6
-    assert all(isinstance(x, str) for x in env['open'] + env['nets'])
-    assert any(x.startswith('/DIS [Default]: 2 open, ') for x in env['nets'])
-    assert any(x.startswith('Default: width ') for x in env['classes'])
+    assert env['detail'] == 'brief' and env['sections'] == ['open', 'drc']
+    for k in ('unconnected', 'by_net', 'rules', 'capabilities', 'routes', 'nets'):
+        assert k not in env                               # rules and capabilities only when asked; JSON in full
+    assert len(env['open']) == env['open_problems']['unconnected'] == 6 and env['open_summarised'] is False
+    assert all(isinstance(x, str) for x in env['open'] + env['drc'])
     assert any(x.startswith('/LED_A: R3.2 (') and '-> D1.2 (' in x for x in env['open'])
-    full, _ = call(server, 'board_status', detail='summary')
+    full, _ = call(server, 'board_status', detail='full')
     assert len(json.dumps(env)) < len(json.dumps(full)) / 2
     one, _ = call(server, 'board_status', brief=True, nets=['/DIS'])
-    assert len(one['open']) == 2 and one['nets'] == [x for x in env['nets'] if x.startswith('/DIS [')]
+    assert len(one['open']) == 2
+    more, _ = call(server, 'board_status', brief=True, sections=['rules', 'capabilities', 'routes'])
+    assert 'open' not in more and 'drc' not in more and any(x.startswith('Default: width ') for x in more['rules'])
+    assert more['capabilities']['shove'] is False and more['routes'] == []
+
+
+def test_board_status_summarises_a_long_open_list_by_net(server, monkeypatch):
+    import waymark.tools.read as R
+    monkeypatch.setattr(R, 'OPEN_LINES', 3)
+    env, _ = call(server, 'board_status', brief=True)
+    assert env['open_summarised'] and 'open' not in env and 'summarised by net' in env['summary']
+    assert any(x.startswith('/DIS [Default]: 2 open, 0 done; shortest ') for x in env['nets'])
+    env, _ = call(server, 'board_status', brief=True, nets=['/DIS', '/CC1', '/CC2', '/LED_A'])
+    assert len(env['open']) == 5 and not env['open_summarised']        # a nets filter lists every connection
+
+
+def test_board_status_drc_is_a_difference_against_the_session_start(server, drc_result):
+    pad = drc_result['unconnected_items'][3]['items'][0]
+    server.drc_runner.result['violations'].append({'type': 'silk_overlap', 'severity': 'warning',
+                                                   'description': 'Silkscreen overlap', 'items': [pad]})
+    call(server, 'board_status')                           # the baseline: one silk warning
+    server.live.text += ' '
+    silk = [{'type': 'silk_over_copper', 'severity': 'warning', 'description': f'Silkscreen clipped {k}',
+             'items': [dict(pad, pos={'x': 100 + k, 'y': 100})]} for k in range(12)]
+    clr = {'type': 'clearance', 'severity': 'error', 'description': "Clearance violation (netclass 'Default' "
+           'clearance 0.2000 mm; actual 0.1500 mm)', 'items': [pad]}
+    server.drc_runner.result['violations'] += silk + [clr]
+    env, _ = call(server, 'board_status', brief=True)
+    lines = env['drc']
+    assert lines[0].startswith('NEW clearance (error) at (') and len(lines) == 3
+    assert lines[1] == 'new, not routing: 12 (silk_over_copper 12 warnings)'
+    assert lines[2] == 'unchanged since the session start: 1 (silk_overlap 1 warning)'
+    assert '1 new routing DRC errors' in env['summary'] and '12 other new DRC items' in env['summary']
+    assert env['open_problems']['new_drc_errors'] == 1

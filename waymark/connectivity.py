@@ -87,9 +87,13 @@ def closes_text(closes, closed, verified):
     n = sum(closed.values())
     if not n:
         return '; closes no connection'
+    if verified and not closes:
+        return f'; closes {n}'
     named = ', '.join(f"{c['from']} -> {c['to']}" for c in closes[:4])
     more = n - min(len(closes), 4)
     tail = (f' and {more} more' if named else '') if more > 0 else ''
+    if named and len(closes) == n:
+        return f'; closes {n}: {named}{tail}'
     by_net = ', '.join(f'{k} {v}' for k, v in list(closed.items())[:4])
     return f'; closes {n} ({by_net})' + (f': {named}{tail}' if named else '' if verified else
                                          ' (KiCad could not name them)')

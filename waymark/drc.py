@@ -24,6 +24,16 @@ _ON_LAYER = re.compile(r' on (\S+\.\w+)\s*$')
 _NET = re.compile(r'\[(.*?)\]')
 _CLEARANCE = re.compile(r"\((.*?)\s+clearance\s+([\d.]+)\s*mm;\s*actual\s+(-?[\d.]+)\s*mm\)")
 PAIRED = {'shorting_items', 'clearance'}            # KiCad re-files a violation between these
+# DRC categories about copper and its rules (docs/TOOLS.md §4.3): board_status lists these in full; every other
+# category (silkscreen, text, courtyards, footprints and libraries, schematic parity, the outline) is counted.
+ROUTING = frozenset((
+    'shorting_items', 'clearance', 'creepage', 'tracks_crossing', 'items_not_allowed', 'copper_edge_clearance',
+    'zones_intersect', 'isolated_copper', 'starved_thermal', 'via_dangling', 'track_dangling', 'hole_clearance',
+    'hole_to_hole', 'holes_co_located', 'connection_width', 'track_width', 'track_angle', 'track_segment_length',
+    'annular_width', 'drill_out_of_range', 'via_diameter', 'padstack', 'microvia_drill_out_of_range',
+    'net_conflict', 'copper_sliver', 'solder_mask_bridge', 'item_on_disabled_layer', 'length_out_of_range',
+    'skew_out_of_range', 'too_many_vias', 'diff_pair_gap_out_of_range', 'diff_pair_uncoupled_length_too_long',
+    'track_on_post_machined_layer', 'track_not_centered_on_via', 'tuning_profile_track_geometries'))
 
 
 def unescape(net):
@@ -92,6 +102,28 @@ def new_violations(drc, baseline, created_uuids=frozenset()):
             continue
         out.append(v)
     return out
+
+
+def drc_difference(drc, baseline, created_uuids=frozenset()):
+    """The DRC against the session's start (docs/TOOLS.md §4.3): {new_routing [v], new_other [v], unchanged [v],
+    resolved [v]}, counted violations only."""
+    new = new_violations(drc, baseline, created_uuids)
+    ids = {id(v) for v in new}
+    base = {_sig(v) for v in (baseline or {}).get('violations', []) if _counted(v)}
+    return {'new_routing': [v for v in new if v.get('type') in ROUTING],
+            'new_other': [v for v in new if v.get('type') not in ROUTING],
+            'unchanged': [v for v in drc.get('violations', []) if _counted(v) and id(v) not in ids and _sig(v) in base],
+            'resolved': resolved_violations(baseline or {}, drc)}
+
+
+def counts_line(vs):
+    """'12 (silk_over_copper 9 warnings, silk_overlap 3 warnings)' or '0'."""
+    by = {}
+    for v in vs:
+        k = (v.get('type'), v.get('severity'))
+        by[k] = by.get(k, 0) + 1
+    parts = [f"{t} {n} {sev}{'s' if n != 1 else ''}" for (t, sev), n in sorted(by.items(), key=lambda kv: -kv[1])]
+    return f"{len(vs)} ({', '.join(parts)})" if vs else '0'
 
 
 def resolved_violations(before, after):
