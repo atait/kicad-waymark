@@ -98,7 +98,9 @@ Rip up the affected copper first, make the change, re-route, longest lines first
 - **One board.** On WRONG_BOARD, stop and ask.
 - **Point, don't describe.** `highlight` shows the human what you mean; "route between what I selected" is
   `get_selection`.
-- **Scripts** read the board from `snapshot_to_disk` (outside the project folder), never the saved file.
+- **Geometry questions** (what is near this pad, which uuids are on this track, a part's pins and their
+  functions): `query`. Scripts that need more read the board from `snapshot_to_disk` (outside the project
+  folder), never the saved file.
 
 ## Known limits
 

@@ -1,7 +1,7 @@
 # Waymark tool contract
 
-**Version 1.1** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: ten tools that
-read, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
+**Version 1.1** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: eleven tools that
+read, query, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
 
 **Units.** mm, in KiCad board coordinates (y points down); angles in degrees. Coordinates to 1 nm (6 decimals).
 Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
@@ -19,6 +19,7 @@ Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
 | `get_selection` | read | The items the human has selected in KiCad, as references | No |
 | `highlight` | read | Selects existing items in the editor for the human, until the next call | No: a selection, not undo-tracked |
 | `snapshot_to_disk` | read | Writes the live board to a scratch file for the agent's own scripts | No |
+| `query` | read | Pads, tracks, vias, zones and parts near a point, in a rectangle, or of one part | No |
 | `check_copper` | check | octiroute's exact checker plus a refill DRC on copper the agent designed | No (temp copy) |
 | `route_batch` | routing | Plans connections in order; commits each REACHED route as its own undo step | Yes: one undo step per route |
 | `commit_copper` | edit | Commits agent-designed copper that passes `check_copper` | Yes: one undo step |
@@ -301,6 +302,31 @@ the server's change, so the next call doesn't report `board_changed`.
 (an absolute directory, or a `.kicad_pcb` path), which must be outside the project folder, for the agent's own
 scripts. Read-only on the board. **Returns:** `files` {`pcb`, `pro`, `dru`}, `fingerprint`. **Errors:**
 `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (a path inside the project folder, relative, or not writable).
+
+### 2.10 `query`
+
+**Purpose.** What is where, for geometry questions (instead of parsing a snapshot): read-only, from the live
+board, exact shapes. Give exactly one of `near`, `region`, `part`.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `near` | {`x`, `y`, `radius`} | radius 1 mm | Items whose copper comes within `radius` of the point, nearest first, each with `distance` (0 = on it) |
+| `region` | {`x1`, `y1`, `x2`, `y2`} | | Items touching the rectangle (parts: their origin inside it), by position |
+| `part` | string | | `REF`: the part (`footprint`), its pads in pad-number order, and the tracks and vias touching them |
+| `layers`, `nets` | [string] | all | Filters |
+| `kinds` | [`pad` \| `track` \| `via` \| `zone` \| `footprint`] | all | |
+| `limit` | int | 100 | At most 1000; `truncated` when more |
+
+**Returns:** `items`, `counts` {kind: n}. Items:
+- pad: `ref` (`REF.PAD`, or `REF.PAD@x,y` when the number repeats), `number`, `net`, `function` (pin function),
+  `pintype`, `layers`, `x`, `y`, `size` [w, h], `angle`, `shape`, `uuid`;
+- track (and arc): `net`, `layer`, `x1`, `y1`, `x2`, `y2`, `width`, `uuid`, `route` (the `r<n>` Waymark committed it
+  as, or null), `locked`;
+- via: `net`, `x`, `y`, `size`, `drill`, `uuid`, `route`, `locked`;
+- zone: `net`, `layers`, `name`, `contains` (the `near` point is inside its outline);
+- footprint: `ref`, `x`, `y`, `angle`, `side` (`F` \| `B`), `locked`, `uuid` (and `pads`, for `part`).
+
+**Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (not exactly one of near/region/part, unknown part, layer or net).
 
 ---
 
@@ -632,5 +658,6 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
 - `render`: the image only with `image: true` (1000 px); `region.plan` crops to a plan over the dimmed board.
 - `commit_copper` and `route_batch`: created uuids only with `detail: "ids"` (or `full`); an unchanged check
   block is not repeated; `route_batch` returns `route_ids`.
+- New tool `query` (§2.10).
 - `route_batch` keeps the whole call (planning, DRC, commits) under `time_budget_s`, now 110 s by default, starts
   a connection only if its budget fits, and estimates what the `NOT_TRIED` rest need.

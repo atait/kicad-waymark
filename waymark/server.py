@@ -30,9 +30,9 @@ from .live import LiveBoard, guard_write, materialize
 from .project import rules_state
 from .render import write_pane_html
 from .run import Run, empty_progress
-from .tools import edit, published, read, routing, select
+from .tools import edit, published, query, read, routing, select
 
-TOOL_MODULES = (read, select, edit, routing)
+TOOL_MODULES = (read, select, edit, routing, query)
 HIGHLIGHT_FILE = '.waymark_highlight.json'
 DEFAULT_RUN_ROOT = Path('~/.cache/waymark/runs')
 

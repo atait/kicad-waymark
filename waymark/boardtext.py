@@ -62,7 +62,9 @@ class BoardText:
                 t = next((t for t in kids(fp, 'fp_text') if len(t) > 2 and t[1] == 'reference'), None)
                 ref = t[2] if t else '?'
             fu = _uuid(fp)
-            f = {'kind': 'footprint', 'ref': ref, 'uuid': fu, 'at': (_r(fx), _r(fy), _r(frot)), 'locked': _locked(fp)}
+            side = kid(fp, 'layer')
+            f = {'kind': 'footprint', 'ref': ref, 'uuid': fu, 'at': (_r(fx), _r(fy), _r(frot)), 'locked': _locked(fp),
+                 'side': 'B' if side and side[1] == 'B.Cu' else 'F'}
             if fu:
                 self.footprints[fu] = f
                 self.by_uuid[fu] = f
@@ -73,9 +75,14 @@ class BoardText:
                 size = nums(kid(pad, 'size'), 2) if kid(pad, 'size') else (0.0, 0.0)
                 lay = kid(pad, 'layers')
                 layers = octiroute.expand_layers(lay[1:] if lay else [], cu)
+                pf, pt = kid(pad, 'pinfunction'), kid(pad, 'pintype')
                 p = {'kind': 'pad', 'ref': f'{ref}.{num}', 'uuid': _uuid(pad), 'net': _net_of(pad),
                      'x': _r(fx + dx), 'y': _r(fy + dy), 'layers': [l for l in cu if l in layers],
-                     'radius': max(size) / 2 if size else 0.0, 'footprint': ref, 'locked': f['locked']}
+                     'radius': max(size) / 2 if size else 0.0, 'footprint': ref, 'locked': f['locked'],
+                     'number': num, 'size': [_r(size[0]), _r(size[1])] if size else [0.0, 0.0],
+                     'angle': _r(at[2]) if len(at) > 2 else _r(frot), 'shape': pad[3] if len(pad) > 3 else None,
+                     'smd': pad[2] == 'smd' if len(pad) > 2 else False,
+                     'function': pf[1] if pf and len(pf) > 1 else None, 'pintype': pt[1] if pt and len(pt) > 1 else None}
                 self.pads.append(p)
                 if p['uuid']:
                     self.by_uuid[p['uuid']] = p

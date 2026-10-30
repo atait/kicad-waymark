@@ -17,7 +17,7 @@ differential pairs, fanout) that you run over a board from its CLI or plugin. Wa
 agent decides the order, landmarks, layers and lanes of each connection, sees every refusal with its cause, and
 each route lands on the live board as its own undo step that you can inspect or Ctrl+Z.
 
-Tools: `board_status`, `render`, `get_selection`, `highlight`, `snapshot_to_disk`, `check_copper`,
+Tools: `board_status`, `render`, `query`, `get_selection`, `highlight`, `snapshot_to_disk`, `check_copper`,
 `route_batch`, `commit_copper`, `rip_up`, `refill_zones`. The contract is [docs/TOOLS.md](docs/TOOLS.md).
 
 ## Install
@@ -52,7 +52,7 @@ In the project folder where you run Claude Code (usually the KiCad project folde
    `~/.claude/skills/` for every project). It tells the agent how to work: plan, check, commit; never waive DRC;
    Konnect for non-routing work; rip up rather than draw around its own mistakes; refill zones at the end.
 4. Start Claude Code in that folder, approve the project's MCP servers, and check `/mcp` lists `waymark` as
-   connected with 10 tools.
+   connected with 11 tools.
 
 Optional settings (`env` in `.mcp.json`): `WAYMARK_RUN_ROOT` (scratch directory, default
 `~/.cache/waymark/runs`), `WAYMARK_FROZEN_NETS` (nets no tool may touch), `KICAD_API_SOCKET` (when several KiCads
