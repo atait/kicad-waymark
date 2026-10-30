@@ -347,7 +347,7 @@ Every key listed is always present: null, [], false or 0 when it has no value.
 | `summary` | string | One line |
 | `board` | string | The open board's path |
 | `board_changed` | bool | §4.7 |
-| `changes` | null \| {`by_net` {net: {`tracks` [+added, −removed], `vias` [+, −]}}, `footprints_moved` [ref], `rules` (null \| {`nets` [nets whose live class differs from the saved file], `live`})} | When `board_changed`; `rules` when the net classes or design rules changed (§4.14) |
+| `changes` | null \| {`by_net` {net: {`tracks` [+added, −removed], `vias` [+, −]}}, `footprints_moved` [ref], `rules` (null \| {`nets` [nets whose live class differs from the saved file], `live`}), `more_nets` (only when more than 20 nets changed: `by_net` then holds the 20 that changed most)} | When `board_changed`; `rules` when the net classes or design rules changed (§4.14) |
 | `progress` | {`open_problems`, `start`, `best`} | §3.7 |
 | `truncated` | bool | A list in this reply was capped |
 | *tool fields* | | §2 |

@@ -34,6 +34,7 @@ from .tools import edit, published, query, read, routing, select
 
 TOOL_MODULES = (read, select, edit, routing, query)
 HIGHLIGHT_FILE = '.waymark_highlight.json'
+CHANGED_NETS = 20                  # board_changed: the nets listed in changes.by_net, most changed first
 DEFAULT_RUN_ROOT = Path('~/.cache/waymark/runs')
 
 
@@ -265,6 +266,10 @@ class Waymark:
                 if self.last_fp != fp:
                     changed = True
                     changes = self.cached('index', fp, lambda: BoardText(text)).diff(BoardText(self.last_text))
+                    nets = sorted(changes['by_net'].items(), key=lambda kv: -sum(map(sum, kv[1].values())))
+                    if len(nets) > CHANGED_NETS:              # a big edit: the nets that changed most, and a count
+                        changes['by_net'] = dict(nets[:CHANGED_NETS])
+                        changes['more_nets'] = len(nets) - CHANGED_NETS
                 if self.last_rules is not None and self.last_rules != rules['key']:
                     changed = True
                     changes = changes or {'by_net': {}, 'footprints_moved': []}
