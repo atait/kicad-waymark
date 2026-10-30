@@ -13,10 +13,11 @@ def _end(it, index):
     d = index.by_uuid.get(it.get('uuid'))
     x, y = it['pos']['x'], it['pos']['y']
     if d is not None and d['kind'] == 'pad':
-        return {'pad': index.pad_name(d), 'kind': 'pad', 'x': d['x'], 'y': d['y'], 'layers': d['layers']}, d['net']
+        return {'pad': index.pad_name(d), 'kind': 'pad', 'x': d['x'], 'y': d['y'], 'layers': d['layers'],
+                'uuid': it.get('uuid')}, d['net']
     m = map_item(it, index)
     layers = [m['layer']] if m['layer'] and m['layer'] != 'all' else (d['layers'] if d and 'layers' in d else [])
-    return {'pad': None, 'kind': m['kind'], 'x': x, 'y': y, 'layers': layers}, m['net']
+    return {'pad': None, 'kind': m['kind'], 'x': x, 'y': y, 'layers': layers, 'uuid': it.get('uuid')}, m['net']
 
 
 def unconnected(drc, index, octi=None):
@@ -37,6 +38,61 @@ def unconnected(drc, index, octi=None):
                     'distance_mm': round(math.hypot(a['x'] - b['x'], a['y'] - b['y']), 3), 'net_class': cls})
     out.sort(key=lambda e: str(e['net']))          # stable: DRC order within a net
     return out
+
+
+def closes(before_open, after_open, nets, joined, limit=50):
+    """What a commit closed (docs/TOOLS.md §2.6), from KiCad after it, never from the plan:
+    - `closed` {net: n}: how many fewer connections of each of `nets` the refill DRC counts after the commit
+      than before it (the same count board_status gives);
+    - `closes` [{net, from, to}]: connections of the earlier list that KiCad's connectivity now joins
+      (`joined(uuid)` -> the uuids connected to that item, or None when KiCad can't say). A pair the DRC still
+      lists open is never named, nor more pairs on a net than its count went down by.
+    Returns (closes, closed, verified): verified False when KiCad couldn't be asked (counts only)."""
+    def label(e):
+        return e['pad'] or f"({e['x']:g},{e['y']:g})"
+
+    def key(e):
+        return frozenset((label(e['from']), label(e['to'])))
+    nets = set(nets)
+    still = {key(e) for e in after_open}
+    n_before, n_after = {}, {}
+    for e in before_open:
+        n_before[e['net']] = n_before.get(e['net'], 0) + 1
+    for e in after_open:
+        n_after[e['net']] = n_after.get(e['net'], 0) + 1
+    closed = {n: n_before.get(n, 0) - n_after.get(n, 0) for n in sorted(nets, key=str)
+              if n_before.get(n, 0) - n_after.get(n, 0) > 0}
+    out, verified, clusters = [], True, {}
+    for e in before_open:
+        net = e['net']
+        if net not in closed or key(e) in still or sum(1 for c in out if c['net'] == net) >= closed[net]:
+            continue
+        a, b = e['from'].get('uuid'), e['to'].get('uuid')
+        if not a or not b:
+            continue
+        group = next((g for g in clusters.get(net, []) if a in g), None)
+        if group is None:
+            group = joined(a)
+            if group is None:
+                verified = False
+                break
+            clusters.setdefault(net, []).append(group)
+        if b in group:
+            out.append({'net': net, 'from': label(e['from']), 'to': label(e['to'])})
+    return (out[:limit] if verified else []), closed, verified
+
+
+def closes_text(closes, closed, verified):
+    """'; closes 3: GND U1.3 -> C1.2, …' for a summary line, or ''."""
+    n = sum(closed.values())
+    if not n:
+        return '; closes no connection'
+    named = ', '.join(f"{c['from']} -> {c['to']}" for c in closes[:4])
+    more = n - min(len(closes), 4)
+    tail = (f' and {more} more' if named else '') if more > 0 else ''
+    by_net = ', '.join(f'{k} {v}' for k, v in list(closed.items())[:4])
+    return f'; closes {n} ({by_net})' + (f': {named}{tail}' if named else '' if verified else
+                                         ' (KiCad could not name them)')
 
 
 def pad_groups(octi):

@@ -20,6 +20,37 @@ class FakeLive:
         self.path, self.text = Path(board_path).resolve(), text
         self.selection, self.busy, self.log, self.reachable = [], 0, [], True
         self.commits = []                  # undo messages, one per pushed commit
+        self.live_classes = None           # netclasses(): KiCad's live netclasses, None = this KiCad can't say
+        self.connectivity = True           # connected(): False = this KiCad can't say
+
+    def netclasses(self):
+        return self.live_classes
+
+    def connected(self, uuid):
+        """KiCad's connectivity, faked from the board text: same-net pads (as discs), tracks and vias joined
+        where they touch on a shared layer. Zones are ignored."""
+        if not self.connectivity:
+            return None
+        from shapely.geometry import LineString, Point
+        from waymark.boardtext import BoardText
+        idx = BoardText(self.text)
+        items = [(p['uuid'], p['net'], set(p['layers']), Point(p['x'], p['y']).buffer(p['radius'] * 0.7))
+                 for p in idx.pads if p['uuid']]
+        items += [(t['uuid'], t['net'], {t['layer']}, LineString([(t['x1'], t['y1']), (t['x2'], t['y2'])])
+                   .buffer(t['width'] / 2)) for t in idx.tracks.values()]
+        items += [(v['uuid'], v['net'], set(v['layers']), Point(v['x'], v['y']).buffer(v['size'] / 2))
+                  for v in idx.vias.values()]
+        start = next((i for i, it in enumerate(items) if it[0] == uuid), None)
+        if start is None:
+            return {uuid}
+        seen, todo = {start}, [start]
+        while todo:
+            a = items[todo.pop()]
+            for j, b in enumerate(items):
+                if j not in seen and b[1] == a[1] and a[2] & b[2] and a[3].intersects(b[3]):
+                    seen.add(j)
+                    todo.append(j)
+        return {items[j][0] for j in seen}
 
     def _check(self):
         from waymark.envelope import WaymarkError
@@ -114,15 +145,19 @@ class FakeLive:
 
 
 class FakeDrc:
-    def __init__(self, result):
-        self.result, self.calls = result, 0
+    """The refill DRC: always `result`, or (`then`) these results in turn, the last one repeated."""
+
+    def __init__(self, result, then=None):
+        self.result, self.calls, self.then, self.pcbs = result, 0, list(then or []), []
 
     def __call__(self, pcb, out_json):
         assert Path(pcb).exists()
         self.calls += 1
+        self.pcbs.append(Path(pcb))
+        res = self.then[min(self.calls, len(self.then)) - 1] if self.then else self.result
         Path(out_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(out_json).write_text(json.dumps(self.result))
-        return copy.deepcopy(self.result), 1.5
+        Path(out_json).write_text(json.dumps(res))
+        return copy.deepcopy(res), 1.5
 
 
 @pytest.fixture

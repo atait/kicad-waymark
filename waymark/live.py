@@ -4,6 +4,7 @@ Reads go through get_as_string, which works in every editor state (S1, S2.6). It
 selection changes get AS_BUSY while a tool or dialog is active (S2.5); they retry briefly and then
 raise EDITOR_BUSY (docs/TOOLS.md §4.1). Nothing here saves, reverts or refills the board.
 """
+import json
 import os
 import shutil
 import time
@@ -43,8 +44,9 @@ def guard_write(path, project_dir):
                          details={'path': str(path), 'project_dir': str(project_dir)})
 
 
-def materialize(text, real_board, dest_dir, project_dir=None, name=None):
-    """Write the board text to dest_dir with the project's .kicad_pro and .kicad_dru beside it.
+def materialize(text, real_board, dest_dir, project_dir=None, name=None, pro=None):
+    """Write the board text to dest_dir with the project's .kicad_pro and .kicad_dru beside it; `pro` (a dict)
+    replaces the .kicad_pro (KiCad's live netclasses, project.live_pro).
     Returns {pcb, pro, dru} paths (pro/dru None when the project has none)."""
     dest_dir = Path(dest_dir)
     guard_write(dest_dir, project_dir if project_dir is not None else Path(real_board).parent)
@@ -57,7 +59,10 @@ def materialize(text, real_board, dest_dir, project_dir=None, name=None):
     out = {'pcb': str(pcb), 'pro': None, 'dru': None}
     for ext, key in (('.kicad_pro', 'pro'), ('.kicad_dru', 'dru')):
         src = real.with_suffix(ext)
-        if src.exists():
+        if key == 'pro' and pro is not None:
+            pcb.with_suffix(ext).write_text(json.dumps(pro, indent=2))
+            out[key] = str(pcb.with_suffix(ext))
+        elif src.exists():
             shutil.copyfile(src, pcb.with_suffix(ext))
             out[key] = str(pcb.with_suffix(ext))
     return out
@@ -142,6 +147,36 @@ class LiveBoard:
 
     def get_string(self):
         return self._call(lambda b: b.get_as_string())
+
+    def netclasses(self):
+        """{net: {name, track_width, clearance, via_diameter, via_drill}} (mm; None where the class sets
+        nothing): each net's effective netclass as KiCad holds it now, Board Setup edits included before they
+        are saved. Works in every editor state. None when this KiCad can't say (kipy or KiCad too old)."""
+        def mm(v):
+            return None if v is None else round(v / 1e6, 6)
+
+        def f(b):
+            nets = [n for n in b.get_nets() if n.name]
+            out = {}
+            for name, nc in b.get_netclass_for_nets(nets).items():
+                out[name] = {'name': nc.name, 'track_width': mm(nc.track_width), 'clearance': mm(nc.clearance),
+                             'via_diameter': mm(nc.via_diameter), 'via_drill': mm(nc.via_drill)}
+            return out
+        try:
+            return self._call(f)
+        except (AsBusy, AttributeError, WaymarkError):
+            return None
+
+    def connected(self, uuid):
+        """The uuids KiCad's connectivity joins to this item (pads, tracks, vias, zones; the item itself
+        included), from GetConnectedItems (KiCad 10.0.1+). None when this KiCad can't say or is busy."""
+        from kipy.errors import ApiError
+        from kipy.proto.common.types import KIID
+        try:
+            b = self._board()
+            return {i.id.value for i in b.get_connected_items(KIID(value=uuid)) if hasattr(i, 'id')} | {uuid}
+        except (ApiError, AsBusy, AttributeError, WaymarkError):
+            return None
 
     # -------------------------------------------------------------- selection (AS_BUSY when a tool is active)
     def selection_ids(self):

@@ -310,7 +310,8 @@ def test_rip_up_keeps_frozen_nets(server):
 
 def test_rip_up_region_with_layers_and_nets(server):
     call(server, 'commit_copper', **LED_A)
-    env, _ = call(server, 'rip_up', region={'x1': 115, 'y1': 118, 'x2': 118.5, 'y2': 118.5, 'layers': ['B.Cu']})
+    env, _ = call(server, 'rip_up', region={'x1': 115, 'y1': 118, 'x2': 118.5, 'y2': 118.5, 'layers': ['B.Cu'],
+                                            'all': True})
     # the B.Cu track; both vias are centred in the region too
     assert env['removed']['tracks'] == 1 and env['removed']['vias'] == 2
 
@@ -372,12 +373,13 @@ def real(server):
 @needs_cli
 def test_real_drc_check_and_commit_close_a_connection(real):
     env, _ = call(real, 'check_copper', **LED_A)
-    assert env['ok_copper'] and env['drc']['closes'] == [{'net': '/LED_A', 'from': 'R3.2', 'to': 'D1.2'}]
+    assert env['ok_copper'] and env['drc']['closes'] == {'/LED_A': 1}     # a projection: counts, never names
     assert env['drc']['unconnected_after'] == 5 and env['open_problems_if_committed'] == 5
     assert 'open problems 6 -> 5 if committed' in env['summary']
     assert env['progress']['best'] == 5                   # a projected new low (D6)
     env, _ = call(real, 'commit_copper', **LED_A, check_id='c1')
     assert env['status'] == 'COMMITTED' and env['open_problems'] == {'before': 6, 'after': 5}
+    assert env['closes'] == [{'net': '/LED_A', 'from': 'R3.2', 'to': 'D1.2'}]      # named from KiCad, after the commit
     env, _ = call(real, 'rip_up', route_id='r1')
     assert env['open_problems'] == {'before': 5, 'after': 6}
 

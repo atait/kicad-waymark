@@ -27,6 +27,7 @@ from .boardtext import BoardText, fingerprint
 from .drc import DrcCache, run_refill_drc
 from .envelope import Capped, WaymarkError, envelope
 from .live import LiveBoard, guard_write, materialize
+from .project import rules_state
 from .render import write_pane_html
 from .run import Run, empty_progress
 from .tools import edit, published, read, routing, select
@@ -39,8 +40,9 @@ DEFAULT_RUN_ROOT = Path('~/.cache/waymark/runs')
 class Context:
     """What a tool handler sees for one call."""
 
-    def __init__(self, server, params, board, text, fp, call):
+    def __init__(self, server, params, board, text, fp, call, rules=None):
         self.server, self.params, self.board, self.text, self.fp, self.call = server, params, board, text, fp, call
+        self.rules = rules or {'key': '', 'pro': None, 'differs': [], 'live': False}
         self.project_dir = Path(board).parent
         self.run = server.run
         self.run_root = server.run_root
@@ -60,13 +62,23 @@ class Context:
         self.text, self.fp = text, fingerprint(text)
         self.server.last_fp, self.server.last_text = self.fp, text
 
+    @property
+    def key(self):
+        """The board and its rules (project.py): what every cache, DRC reuse and check id depends on."""
+        return fingerprint(self.fp + self.rules['key']) if self.rules['key'] else self.fp
+
+    def live_connected(self, uuid):
+        """KiCad's connectivity now: the uuids joined to this item, or None when KiCad can't say."""
+        f = getattr(self.live, 'connected', None)
+        return f(uuid) if f else None
+
     def index(self):
         return self.server.cached('index', self.fp, lambda: BoardText(self.text))
 
     def materialized(self):
         """The live string as a file in the scratch directory, with the .kicad_pro/.kicad_dru beside it."""
-        return self.server.cached('live_file', self.fp, lambda: materialize(
-            self.text, self.board, self.run.dir / 'live', project_dir=self.project_dir))
+        return self.server.cached('live_file', self.key, lambda: materialize(
+            self.text, self.board, self.run.dir / 'live', project_dir=self.project_dir, pro=self.rules['pro']))
 
     def octi(self):
         import octiroute
@@ -76,14 +88,14 @@ class Context:
                 return octiroute.Board(self.materialized()['pcb'])
             except SystemExit as e:                  # octiroute reports bad boards with SystemExit
                 raise WaymarkError('INTERNAL', f'cannot model this board: {e}')
-        return self.server.cached('octi', self.fp, parse)
+        return self.server.cached('octi', self.key, parse)
 
     def has_dru(self):
         return Path(self.board).with_suffix('.kicad_dru').exists()
 
     def board_drc(self):
         """Refill DRC of the board alone: (result, seconds, reused_from_call or None), reused by fingerprint."""
-        hit = self.server.drc_cache.get(self.fp)
+        hit = self.server.drc_cache.get(self.key)
         if hit is not None:
             return hit['result'], 0, hit['call']
         out = self.run.dir / 'drc' / f'drc_{self.call:04d}.json'
@@ -91,7 +103,7 @@ class Context:
         result, secs = self.server.drc_runner(self.materialized()['pcb'], out)
         self.run.drc_runs += 1
         self.run.drc_seconds += secs
-        self.server.drc_cache.put(self.fp, result, self.call, secs)
+        self.server.drc_cache.put(self.key, result, self.call, secs)
         return result, secs, None
 
     def show(self, uuids):
@@ -121,7 +133,7 @@ class Waymark:
         self.run = None
         self.drc_cache = DrcCache()
         self._cache = {}
-        self.last_fp = self.last_text = self.last_board = None
+        self.last_fp = self.last_text = self.last_board = self.last_rules = None
         self.own_highlight = None          # {'own': [uuid] asked, 'shown': [uuid] KiCad reported, 'saved': [uuid]}
         self._started = False
         self._announced = None             # the KiCad line last written to stderr
@@ -212,7 +224,7 @@ class Waymark:
         """Run one tool call. Returns (envelope dict, png path or None)."""
         args = dict(args or {})
         tool = self.tools.get(name)
-        note = None
+        note = rules_note = None
         ctx = None
         board = changes = None
         changed = False
@@ -248,12 +260,24 @@ class Waymark:
                 self.run = Run(board, self.run_root)
                 self.drc_cache = DrcCache()
             call_no = self.run.begin_call()
-            if self.last_fp is not None and self.last_board == board and self.last_fp != fp:
-                changed = True
-                changes = self.cached('index', fp, lambda: BoardText(text)).diff(BoardText(self.last_text))
-            self.last_fp, self.last_text, self.last_board = fp, text, board
-            ctx = Context(self, args, board, text, fp, call_no)
+            rules = rules_state(open_board, self.live)
+            if self.last_fp is not None and self.last_board == board:
+                if self.last_fp != fp:
+                    changed = True
+                    changes = self.cached('index', fp, lambda: BoardText(text)).diff(BoardText(self.last_text))
+                if self.last_rules is not None and self.last_rules != rules['key']:
+                    changed = True
+                    changes = changes or {'by_net': {}, 'footprints_moved': []}
+                    changes['rules'] = {'nets': rules['differs'][:50], 'live': rules['live']}
+                    rules_note = ('net classes or design rules changed' + (
+                        f" ({len(rules['differs'])} nets differ from the saved .kicad_pro: KiCad's live classes are used)"
+                        if rules['differs'] else '') + '; plans and checks use them')
+            if changes is not None:
+                changes.setdefault('rules', None)
+            self.last_fp, self.last_text, self.last_board, self.last_rules = fp, text, board, rules['key']
+            ctx = Context(self, args, board, text, fp, call_no, rules)
             res = tool.handler(ctx)
+            note = '; '.join(n for n in (note, rules_note) if n) or None
             summary = res.summary if not note else f'{res.summary} ({note})'
             env = envelope(name, summary=summary, board=board, board_changed=changed, changes=changes,
                            progress=self.run.progress(), truncated=ctx.cap.truncated, fields=res.fields)

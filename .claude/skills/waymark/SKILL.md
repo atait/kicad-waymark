@@ -77,8 +77,8 @@ Rip up the affected copper first, make the change, re-route, longest lines first
 - Per connection: `width`, `via: [diameter, drill]` (an array), `vias: false`, `layers`, `layers_after`,
   `landmarks` (with `layer`, the via goes exactly there), `lanes` (soft corridors), `time_budget_s`.
 - `rip_up`: by `route_id`, by `items` (UUIDs, the precise tool), by `net` + `between` two pads (refused at branch
-  points; the error names the junction), or by `region` **always with a `nets` filter**. Dry-run a region rip
-  first.
+  points; the error names the junction), or by `region` with `nets` (or `all: true`). Dry-run a region rip right
+  before it: a preview from before a commit no longer applies.
 
 ## Rules
 
@@ -92,7 +92,6 @@ Rip up the affected copper first, make the change, re-route, longest lines first
 - **EDITOR_BUSY**: say once "press Esc in KiCad", keep planning, commit later. No retry loops.
 - **The human edits too.** On `board_changed` or `footprints_moved`, call `board_status` before planning on.
 - **One board.** On WRONG_BOARD, stop and ask.
-- **Trust `board_status`.** A commit's `closes` list has been wrong; the status count is the truth.
 - **Point, don't describe.** `highlight` shows the human what you mean; "route between what I selected" is
   `get_selection`.
 - **Scripts** read the board from `snapshot_to_disk` (outside the project folder), never the saved file.

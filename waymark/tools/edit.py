@@ -14,7 +14,7 @@ from collections import deque
 from shapely.geometry import LineString, Point, box
 
 from ..boardtext import BoardText, fingerprint
-from ..connectivity import islands_text, pour_islands, unconnected
+from ..connectivity import closes as closes_of, closes_text, islands_text, pour_islands, unconnected
 from ..copper import copper_key, insert_copper, matches, routes_from_params
 from ..drc import new_violations, problem as drc_problem, resolved_violations
 from ..envelope import WaymarkError
@@ -69,7 +69,7 @@ def _drc_with_copper(ctx, routes, cid):
     before = measure(ctx, record=False)                   # the board alone: cached by fingerprint
     text, created = insert_copper(ctx.text, routes, idx.copper)
     d = run.dir / 'check' / cid
-    files = materialize(text, ctx.board, d, project_dir=ctx.project_dir)
+    files = materialize(text, ctx.board, d, project_dir=ctx.project_dir, pro=ctx.rules['pro'])
     after, secs = ctx.server.drc_runner(files['pcb'], d / 'drc.json')
     run.drc_runs += 1
     run.drc_seconds += secs
@@ -89,24 +89,13 @@ def _drc_with_copper(ctx, routes, cid):
     resolved = [prob(v, False) for v in resolved_violations(before.drc, after)]
     unc_after = unconnected(after, idx2)
 
-    def pairs(lst):
-        out = {}
-        for e in lst:
-            out.setdefault(e['net'], []).append((e['from']['pad'] or f"({e['from']['x']:g},{e['from']['y']:g})",
-                                                 e['to']['pad'] or f"({e['to']['x']:g},{e['to']['y']:g})"))
-        return out
-    pb, pa = pairs(before.open), pairs(unc_after)
-    closes = []
-    for net, lst in pb.items():                           # DRC may name another pad pair of the same groups
-        gone = len(lst) - len(pa.get(net, []))
-        still = {frozenset(x) for x in pa.get(net, [])}
-        named = [x for x in lst if frozenset(x) not in still] + [x for x in lst if frozenset(x) in still]
-        closes += [{'net': net, 'from': a, 'to': b} for a, b in named[:max(gone, 0)]]
+    nets = {r['net'] for r in routes}                     # a projection: counts only; names come after a commit
+    _, closes, _ = closes_of(before.open, unc_after, nets, lambda u: None)
     vs_base = new_violations(after, run.baseline, created_uuids=mine)
     open_if = len(unc_after) + sum(1 for v in vs_base if v.get('severity') == 'error')
     cap = ctx.cap
     return {'ran': True, 'seconds': secs, 'reused': None, 'new': cap(new, LIMITS['new']),
-            'resolved': cap(resolved, LIMITS['resolved']), 'closes': cap(closes, LIMITS['closes']),
+            'resolved': cap(resolved, LIMITS['resolved']), 'closes': closes,
             'unconnected_after': len(unc_after),
             'pour_islands': cap(pour_islands(before.open, unc_after, new, idx2), LIMITS['closes'])}, open_if, before.now
 
@@ -123,7 +112,7 @@ def run_check(ctx, routes, drc=True, reuse=None):
     problems = [p for r in res['routes'] for p in r['problems']]
     warnings = [p for r in res['routes'] for p in r['warnings'] + r['notes']]
     now = run.now
-    drc_block = {'ran': False, 'seconds': 0, 'reused': None, 'new': [], 'resolved': [], 'closes': [],
+    drc_block = {'ran': False, 'seconds': 0, 'reused': None, 'new': [], 'resolved': [], 'closes': {},
                  'unconnected_after': None, 'pour_islands': []}
     open_if = None
     if reuse is not None:
@@ -135,7 +124,7 @@ def run_check(ctx, routes, drc=True, reuse=None):
             measure(ctx)                                  # the first DRC is the baseline (§4.3)
         drc_block, open_if, now = _drc_with_copper(ctx, routes, cid)
     ok_copper = not any(p['severity'] == 'error' for p in problems + drc_block['new'])
-    run.checks[cid] = {'fp': ctx.fp, 'key': copper_key(routes), 'drc': drc_block if drc_block['ran'] else None,
+    run.checks[cid] = {'fp': ctx.key, 'key': copper_key(routes), 'drc': drc_block if drc_block['ran'] else None,
                        'open_if': open_if, 'ok_copper': ok_copper, 'routes': routes, 'call': ctx.call,
                        'source': 'check_copper'}
     if open_if is not None and reuse is None:
@@ -177,7 +166,7 @@ def _drc_text(check):
         return '; exact checker only (drc false)'
     s = ''
     if d['closes']:
-        s += '; closes ' + ', '.join(f"{c['from']} -> {c['to']}" for c in d['closes'][:4])
+        s += f"; would close {sum(d['closes'].values())} ({', '.join(f'{k} {v}' for k, v in list(d['closes'].items())[:4])})"
     warn = [p for p in d['new'] if p['severity'] == 'warning']
     if warn:
         s += f'; {_plural(len(warn), "new DRC warning")} ({", ".join(sorted({p["kind"] for p in warn}))})'
@@ -287,7 +276,7 @@ def _routes_by_check_id(ctx, ids):
         if not c['ok_copper']:
             raise WaymarkError('BAD_INPUT', f"{cid} did not pass (ok_copper false): fix the copper and check it again; "
                              'nothing written', details={'check_id': cid})
-        if c['fp'] != ctx.fp:
+        if c['fp'] != ctx.key:
             raise WaymarkError('BAD_INPUT', f"the board changed since {cid} (call {c['call']}): its copper was checked on "
                              'an earlier board. Check it again (check_copper), or give the copper with the check_id; '
                              'nothing written', details={'check_id': cid, 'checked_at_call': c['call']})
@@ -323,7 +312,7 @@ def commit_copper(ctx):
         c = run.checks.get(cid)
         if c is None:
             notes.append(f'check_id {cid} is unknown; checked again')
-        elif c['fp'] != ctx.fp:
+        elif c['fp'] != ctx.key:
             notes.append(f'the board changed since {cid}; checked again')
         elif c['key'] != key:
             notes.append(f'the copper differs from {cid}; checked again')
@@ -348,7 +337,8 @@ def commit_copper(ctx):
         return Result(summary, {'status': 'REFUSED', 'route_ids': [], 'created': empty, 'undo_message': None,
                                 'pour_islands': [], 'check': check, 'refusal': ref, 'verified': None,
                                 'open_problems': {'before': run.now, 'after': run.now}}, nets=tuple(nets))
-    before = measure(ctx, record=False).now
+    m0 = measure(ctx, record=False)
+    before = m0.now
     tracks = [dict(t, net=r['net']) for r in routes for t in r['tracks']]
     vias = [dict(v, net=r['net']) for r in routes for v in r['vias']]
     try:
@@ -380,19 +370,20 @@ def commit_copper(ctx):
         run.routes[route_ids[i]]['items'].append({'uuid': m['uuid'], 'kind': m['kind'], 'net': routes[i]['net'],
                                                   'sig': _sig(idx2.by_uuid.get(m['uuid']))})
     run.created |= {m['uuid'] for m in made}
-    after = measure(ctx).now
+    m1 = measure(ctx)
+    after = m1.now
     created = {'tracks': [m['uuid'] for m in made if m['kind'] == 'track'],
                'vias': [m['uuid'] for m in made if m['kind'] == 'via']}
-    closes = check['drc']['closes']
+    closes, closed, verified = closes_of(m0.open, m1.open, nets, ctx.live_connected)
     summary = (f'committed {label}: {_plural(nt, "track")}, {_plural(nv, "via")} as {", ".join(route_ids)} '
                f'(1 undo step, "{message}")')
-    if closes:
-        summary += '; closes ' + ', '.join(f"{c['from']} -> {c['to']}" for c in closes[:4])
+    summary += closes_text(closes, closed, verified)
     summary += islands_text(check['pour_islands'])
     summary += f'; open problems {before} -> {after}{note}'
     if mismatches:
         summary += f'; WARNING: {len(mismatches)} created item(s) differ from what was asked (see verified)'
     return Result(summary, {'status': 'COMMITTED', 'route_ids': route_ids, 'created': created, 'undo_message': message,
+                            'closes': closes, 'closed': closed, 'closes_verified': verified,
                             'pour_islands': check['pour_islands'], 'check': check, 'refusal': None,
                             'verified': {'ok': not mismatches, 'mismatches': mismatches[:20]},
                             'open_problems': {'before': before, 'after': after}}, nets=tuple(nets))
@@ -543,6 +534,11 @@ def _region(ctx, r):
     if bad:
         raise WaymarkError('BAD_INPUT', f'not a copper layer of this board: {", ".join(sorted(bad))}')
     nets = set(r.get('nets') or [])
+    if not nets and not r.get('all'):
+        raise WaymarkError('BAD_INPUT', 'region: give nets (the nets to remove), or all: true to remove every '
+                         'net\'s tracks and vias in it; dry_run first')
+    if nets and r.get('all'):
+        raise WaymarkError('BAD_INPUT', 'region: give nets or all: true, not both')
     unknown = nets - idx.nets
     if unknown:
         raise WaymarkError('BAD_INPUT', f'unknown net(s): {", ".join(sorted(unknown))}')
@@ -778,11 +774,12 @@ TOOLS = [
                              'description': '[REF.PAD, REF.PAD] of net.'},
                  'items': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1,
                            'description': 'Track and via uuids.'},
-                 'region': {'type': 'object', 'description': '{x1, y1, x2, y2, layers?, nets?}: tracks touching it, vias '
-                            'centred in it.',
+                 'region': {'type': 'object', 'description': '{x1, y1, x2, y2, layers?, nets | all: true}: tracks '
+                            'touching it, vias centred in it.',
                             'properties': {'x1': NUM, 'y1': NUM, 'x2': NUM, 'y2': NUM,
                                            'layers': {'type': 'array', 'items': {'type': 'string'}},
-                                           'nets': {'type': 'array', 'items': {'type': 'string'}}},
+                                           'nets': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
+                                           'all': {'type': 'boolean'}},
                             'required': ['x1', 'y1', 'x2', 'y2'], 'additionalProperties': False},
                  'dry_run': {'type': 'boolean', 'description': 'Highlight and list what would go; remove nothing.'}}),
          rip_up),

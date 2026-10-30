@@ -1,12 +1,12 @@
 # Waymark tool contract
 
-**Version 1.0** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: ten tools that
+**Version 1.1** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: ten tools that
 read, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
 
 **Units.** mm, in KiCad board coordinates (y points down); angles in degrees. Coordinates to 1 nm (6 decimals).
 Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
 
-**Contents:** 1 At a glance · 2 Tools · 3 Shared schemas · 4 Behaviour rules · 5 Settings
+**Contents:** 1 At a glance · 2 Tools · 3 Shared schemas · 4 Behaviour rules · 5 Settings · 6 Changes
 
 ---
 
@@ -124,8 +124,9 @@ DRC on a temp copy with the copper added, compared with the board alone. Writes 
 **Returns:** `check_id`; `ok_copper` (no error-severity problem from the checker and no new DRC error: the verdict
 on the copper; the envelope's `ok` only says the call worked); `problems` [problem] (clearance, edge, keepout,
 mask aperture, not 45°, acute corner, via); `warnings` [problem] (same-net overlap, hygiene, via in pad);
-`drc` {`ran`, `seconds`, `reused`, `new` [problem], `resolved` [problem], `closes` [{`net`, `from`, `to`}],
-`unconnected_after`, `pour_islands`}; `open_problems_if_committed`; `open_problems_now`; `pour_islands`;
+`drc` {`ran`, `seconds`, `reused`, `new` [problem], `resolved` [problem], `closes` {net: n} (how many fewer
+open connections each net would have: a projection, so counts only, never names), `unconnected_after`,
+`pour_islands`}; `open_problems_if_committed`; `open_problems_now`; `pour_islands`;
 `notes`; `fingerprint`; `pane_updated`, `png_path`.
 
 `pour_islands` lists pours the copper cuts apart (a net's pads no longer joined by its refilled pour), each with
@@ -209,7 +210,7 @@ input in order; counts `committed`, `undo_steps`, `choices`, `choices_past_cap`,
 `not_tried`; `drc` {`runs`, `seconds`}; `open_problems` {`before`, `after`, `after_source` (`measured`, or
 `projected` when both DRCs were used and the committed copper differs from the last DRC's)}; `seconds`;
 `dry_run`; `verified` {`ok`, `mismatches`} (null when nothing was committed); `notes`; `pour_islands`;
-`pane_updated`, `png_path`.
+`pane_updated`, `png_path`; what the commits closed (§4.15): `closed`, `closes`, `closes_verified`.
 
 Every REACHED or CHOICE route that wasn't committed (a dry run, a hold, a busy editor) carries a `check_id`, and
 a CHOICE's via-free side has its own (`via_free.check_id`): `commit_copper(check_id)` commits exactly that copper
@@ -240,7 +241,8 @@ again on the new board before writing.
 
 **Returns:** `status` (`COMMITTED` \| `REFUSED`), `route_ids` (one per route), `created` {`tracks`, `vias`}
 [uuid], `undo_message`, `check` (as `check_copper`), `refusal` (null, or reason `check_failed` / `drc`, §3.4),
-`verified`, `pour_islands`, `open_problems` {`before`, `after`}.
+`verified`, `pour_islands`, `open_problems` {`before`, `after`}, and what the commit closed (§4.15): `closed`
+{net: n}, `closes` [{`net`, `from`, `to`}], `closes_verified`.
 
 **Errors:** `EDITOR_BUSY` (nothing written; the check result is still in the reply), `WRONG_BOARD`, `FROZEN`,
 `BAD_INPUT` (unknown or failed `check_id`, a stale one alone), `TIMEOUT`.
@@ -254,7 +256,7 @@ again on the new board before writing.
 | `route_id` (string or [string]) | The tracks and vias that route committed. Items edited or deleted since are skipped and listed |
 | `net` + `between` [padA, padB] | The tracks and vias on the shortest copper path between two pads of the net, with dangling stubs on it. A path that also serves a third pad or a zone is `BAD_INPUT` naming it. `net` alone is `BAD_INPUT` |
 | `items` [uuid] | Exactly those tracks and vias |
-| `region` {`x1`, `y1`, `x2`, `y2`, `layers`?, `nets`?} | Every track touching the rectangle and every via centred in it |
+| `region` {`x1`, `y1`, `x2`, `y2`, `layers`?, `nets` \| `all`} | Every track touching the rectangle and every via centred in it, of the nets given; `all: true` takes every net. One of `nets` / `all` is required (`BAD_INPUT` otherwise) |
 
 Also `dry_run` (bool): highlight what would go (until the next call) and list it, removing nothing.
 
@@ -308,7 +310,7 @@ Every key listed is always present: null, [], false or 0 when it has no value.
 | `summary` | string | One line |
 | `board` | string | The open board's path |
 | `board_changed` | bool | §4.7 |
-| `changes` | null \| {`by_net` {net: {`tracks` [+added, −removed], `vias` [+, −]}}, `footprints_moved` [ref]} | When `board_changed` |
+| `changes` | null \| {`by_net` {net: {`tracks` [+added, −removed], `vias` [+, −]}}, `footprints_moved` [ref], `rules` (null \| {`nets` [nets whose live class differs from the saved file], `live`})} | When `board_changed`; `rules` when the net classes or design rules changed (§4.14) |
 | `progress` | {`open_problems`, `start`, `best`} | §3.7 |
 | `truncated` | bool | A list in this reply was capped |
 | *tool fields* | | §2 |
@@ -360,6 +362,7 @@ One per connection of `route_batch` (`detail: full`).
 | `pour_islands` | [object] | Pours this route cuts apart |
 | `committed`, `route_id`, `undo_message`, `created` {`tracks`, `vias`} | | |
 | `check_id` | string \| null | For an uncommitted REACHED or CHOICE route |
+| `joined` | bool \| null | After a commit: does KiCad's connectivity join the route's two ends? null when not committed or KiCad can't say |
 | `search` | [object] | Per leg: strict and relaxed outcome |
 | `seconds` | number | |
 
@@ -556,6 +559,26 @@ rules, the schematic, exports. Deny Konnect's tools that draw or delete copper o
 Deny its DRC tools that save the board (`run_drc`, `get_drc_violations`): `board_status` and `check_copper`
 replace them. `examples/.claude/settings.json` does both.
 
+### 4.14 Net classes and rules follow the project, saved or not
+- Every call reads the `.kicad_pro` and `.kicad_dru` and asks KiCad for each net's effective netclass (works in
+  every editor state). Both are part of the key that caches, DRC reuse and check ids depend on: a netclass edit
+  reaches the next plan, check and DRC, and a `check_id` taken before it is stale.
+- A Board Setup edit not yet saved is in KiCad only: when KiCad's classes differ from the file's, the temp copies
+  (the engine's model and the refill DRC) get a `.kicad_pro` that assigns every net its live class. The user's
+  file is never touched.
+- The reply after a change says so: `board_changed`, `changes.rules`, and a note in the summary.
+- Board minimums (`min_clearance` and the like) and custom rules come from the files only (KiCad's API doesn't
+  expose them): they take effect once saved.
+
+### 4.15 What a commit closed
+- `closed` {net: n}: how many fewer open connections each committed net has, from the refill DRC after the
+  commit (the count `board_status` gives).
+- `closes` [{`net`, `from`, `to`}]: connections of the earlier open list that KiCad's own connectivity
+  (GetConnectedItems, KiCad 10.0.1+) joins after the commit. A pair the DRC still lists open is never named, nor
+  more pairs on a net than its count went down by; never from the plan.
+- `closes_verified` false: KiCad couldn't be asked (busy, or too old); counts only.
+- `route_batch` also sets each committed route's `joined`. `check_copper` projects counts only (`drc.closes`).
+
 ---
 
 ## 5. Settings
@@ -571,3 +594,13 @@ Environment variables of the server process (set them in `.mcp.json` `env`):
 | `KICAD_API_SOCKET` | KiCad's default | e.g. `ipc:///tmp/kicad/api-<pid>.sock` when several KiCads run |
 
 KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
+
+---
+
+## 6. Changes
+
+**1.1** (from the helmut_mainboard routing journal)
+- `closes` comes from KiCad after the commit, never from the plan (§4.15); `check_copper`'s `drc.closes` is a
+  projected count per net; route results carry `joined`.
+- Net classes and rules are re-read on every call, including KiCad's unsaved Board Setup (§4.14).
+- `rip_up` by `region` needs `nets` or `all: true`.

@@ -19,7 +19,7 @@ import math
 import time
 
 from ..boardtext import BoardText, fingerprint
-from ..connectivity import islands_text, pour_islands, unconnected
+from ..connectivity import closes as closes_of, closes_text, islands_text, pour_islands, unconnected
 from ..copper import insert_copper, matches
 from ..drc import new_violations, problem as drc_problem
 from ..envelope import WaymarkError
@@ -340,7 +340,21 @@ def _empty(i, c, net):
             'landmarks': c.get('landmarks', []), 'lanes': [], 'tracks': [], 'vias': [], 'segments': 0, 'via_count': 0,
             'length_mm': 0, 'cost': 0, 'problems': [], 'refusal': None, 'via_free': None, 'drc': None,
             'committed': False, 'route_id': None, 'undo_message': None, 'created': {'tracks': [], 'vias': []},
-            'pour_islands': [], 'check_id': None, 'to_copper': None, 'search': [], 'seconds': 0.0}
+            'pour_islands': [], 'check_id': None, 'to_copper': None, 'joined': None, 'search': [], 'seconds': 0.0}
+
+
+def _joined(ctx, r, idx):
+    """True when KiCad's connectivity joins a committed route's two ends (pads, or the copper it ended on),
+    False when it doesn't, None when KiCad can't say."""
+    def uuid_of(spec):
+        pads = idx.find_pads(spec) if isinstance(spec, str) else []
+        return pads[0]['uuid'] if len(pads) == 1 else None
+    a = uuid_of(r['from_pad'])
+    b = uuid_of(r['to_pad']) if r['to_pad'] else (r['to_copper'] or {}).get('uuid')
+    if not a or not b:
+        return None
+    group = ctx.live_connected(a)
+    return None if group is None else b in group
 
 
 # ---------------------------------------------------------------------------- the DRC of planned copper
@@ -353,7 +367,7 @@ def _drc(ctx, routes, tag):
     before = measure(ctx, record=False)
     text, created = insert_copper(ctx.text, routes, idx.copper)
     d = run.dir / 'batch' / f'{ctx.call:04d}_{tag}'
-    files = materialize(text, ctx.board, d, project_dir=ctx.project_dir)
+    files = materialize(text, ctx.board, d, project_dir=ctx.project_dir, pro=ctx.rules['pro'])
     after, secs = ctx.server.drc_runner(files['pcb'], d / 'drc.json')
     run.drc_runs += 1
     run.drc_seconds += secs
@@ -389,7 +403,7 @@ def _drc(ctx, routes, tag):
             if not any(i['message'] == isl['message'] for i in islands[near]):
                 islands[near].append(dict(isl, route=near))
     return {'per': per, 'open_if': open_if, 'seconds': secs, 'names': {r['name'] for r in routes},
-            'islands': islands}
+            'islands': islands, 'open': unc_after}
 
 
 # ---------------------------------------------------------------------------- route_batch
@@ -405,7 +419,8 @@ def route_batch(ctx):
     idx = ctx.index()
     if run.baseline is None:
         measure(ctx)                                       # the first DRC is the baseline (§4.3)
-    before = measure(ctx, record=False).now
+    m0 = measure(ctx, record=False)
+    before = m0.now
     defaults = p.get('defaults', {})
     conns = []
     names = {}
@@ -603,22 +618,29 @@ def route_batch(ctx):
 
     # ---- open problems, once, at the end (§4.3)
     committed_names = {results[i]['name'] for i in committed}
-    after, after_source = before, None
+    after, after_source, after_open = before, None, None
     if committed:
         if not busy and last is not None and drc_set == committed_names:
-            after, after_source = last['open_if'], 'measured'      # the DRC held exactly the committed copper
+            after, after_source, after_open = last['open_if'], 'measured', last['open']   # exactly the committed copper
             run.measure(after)
         elif drc_runs < 2:
             m = measure(ctx)
             drc_runs += 1
             drc_secs += m.seconds
-            after, after_source = m.now, 'measured'
+            after, after_source, after_open = m.now, 'measured', m.open
         else:
             held = len(drc_set - committed_names)
             after = (last['open_if'] + held) if last is not None else before - len(committed)
             after_source = 'projected'
             run.measure(after, source='projected')
             notes.append('open problems after is projected (the call\'s two DRCs are used); board_status measures it')
+    closes, closed, named_ok = [], {}, True
+    if committed:
+        nets_done = {results[i]['net'] for i in committed}
+        if after_open is not None:
+            closes, closed, named_ok = closes_of(m0.open, after_open, nets_done, ctx.live_connected)
+        for i in committed:                                # did KiCad join the two ends of each route?
+            results[i]['joined'] = _joined(ctx, results[i], idx2)
 
     # ---- the pane: the batch's copper over the live board
     pane, png = _pane(ctx, results)
@@ -632,11 +654,11 @@ def route_batch(ctx):
     for r in results:
         if r['committed'] or r['status'] not in ('REACHED', 'CHOICE'):
             continue
-        r['check_id'] = register_plan(run, ctx.fp, ctx.call, [{'net': r['net'], 'name': r['name'], 'tracks': r['tracks'],
+        r['check_id'] = register_plan(run, ctx.key, ctx.call, [{'net': r['net'], 'name': r['name'], 'tracks': r['tracks'],
                                                                'vias': r['vias']}], 'route_batch')
         vf = r['via_free']
         if r['status'] == 'CHOICE' and vf and vf['route']:
-            vf['check_id'] = register_plan(run, ctx.fp, ctx.call, [{'net': r['net'], 'name': r['name'],
+            vf['check_id'] = register_plan(run, ctx.key, ctx.call, [{'net': r['net'], 'name': r['name'],
                                                                     'tracks': vf['route']['tracks'] or [],
                                                                     'vias': vf['route']['vias'] or []}], 'route_batch')
     islands = [i for r in results if r['committed'] or (dry and r['status'] == 'REACHED') for i in r['pour_islands']]
@@ -646,6 +668,7 @@ def route_batch(ctx):
               'blocked': counts['BLOCKED'], 'errors': counts['ERROR'], 'not_tried': counts['NOT_TRIED'],
               'drc': {'runs': drc_runs, 'seconds': round(drc_secs, 2)},
               'open_problems': {'before': before, 'after': after, 'after_source': after_source},
+              'closes': closes, 'closed': closed, 'closes_verified': named_ok,
               'seconds': round(time.perf_counter() - t_call, 2), 'dry_run': dry, 'verified': verified,
               'notes': notes, 'pane_updated': pane, 'png_path': png, 'pour_islands': islands}
     summary = _summary(results, fields, dry, busy)
@@ -698,6 +721,8 @@ def _summary(results, f, dry, busy):
     tail = ''
     if not dry and f['committed']:
         tail = f"; open problems {op['before']} -> {op['after']}" + (' (projected)' if op['after_source'] == 'projected' else '')
+        if op['after_source'] == 'measured':
+            tail += closes_text(f['closes'], f['closed'], f['closes_verified'])
     if busy is not None:
         tail += '; stopped committing: EDITOR_BUSY'
     tail += islands_text(f['pour_islands'])
@@ -718,6 +743,8 @@ def _line(r, dry):
         out += shape(r['tracks'], r['vias'], r['length_mm'])
         if r['to_copper']:
             out += f"; ends on {copper_text(r['to_copper'])}"
+        if r['joined'] is False:
+            out += '; NOT joined in KiCad (its ends are not connected after the commit: see board_status)'
         if r['choice'] in ('default_authorised', 'default_committed_at_cap'):
             vf = r['via_free']
             out += f"; via-free {vf['length_mm']} mm on {vf['layer']} not taken ({r['choice']})"

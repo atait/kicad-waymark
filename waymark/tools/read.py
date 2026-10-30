@@ -169,7 +169,7 @@ def render(ctx):
     png = run.dir / f'render_{run.renders:04d}.png'
     w, h = region['x2'] - region['x1'], region['y2'] - region['y1']
     title = f'{Path(ctx.board).name}  {where}  ({w:.1f} x {h:.1f} mm)  {", ".join(layers)}'
-    hit = ctx.server.drc_cache.get(ctx.fp)          # the open connections, if the last DRC is of this board
+    hit = ctx.server.drc_cache.get(ctx.key)          # the open connections, if the last DRC is of this board
     rats = [((e['from']['x'], e['from']['y']), (e['to']['x'], e['to']['y']))
             for e in unconnected(hit['result'], idx)] if hit else []
     if overlay == 'last':
@@ -204,7 +204,7 @@ def snapshot_to_disk(ctx):
         dest, name = path, Path(ctx.board).name
     guard_write(dest, ctx.project_dir)
     try:
-        files = materialize(ctx.text, ctx.board, dest, project_dir=ctx.project_dir, name=name)
+        files = materialize(ctx.text, ctx.board, dest, project_dir=ctx.project_dir, name=name, pro=ctx.rules['pro'])
     except OSError as e:
         raise WaymarkError('BAD_INPUT', f'cannot write to {dest}: {e.strerror or e}')
     summary = f'live board written to {files["pcb"]} ({len(ctx.text)} chars, fingerprint {ctx.fp[:12]})' + \
