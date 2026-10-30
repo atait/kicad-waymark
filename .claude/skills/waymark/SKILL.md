@@ -1,6 +1,6 @@
 ---
 name: waymark
-description: Routing copper on a KiCad 10 board with the waymark MCP server (route_batch, check_copper, commit_copper, rip_up, refill_zones). Use when asked to route, finish routing, fix or redo tracks and vias, close open connections, or clean up DRC errors from routing on the board open in KiCad's PCB editor.
+description: Routing copper on a KiCad 10 board with the waymark MCP server (route_batch, check_copper, commit_copper, rip_up, refill_zones). Use when asked to route, finish routing, fan out to planes, fix or redo tracks and vias, close open connections, untangle a congested area, or clean up DRC errors from routing on the board open in KiCad's PCB editor.
 ---
 
 # Routing with Waymark
@@ -8,52 +8,112 @@ description: Routing copper on a KiCad 10 board with the waymark MCP server (rou
 Waymark routes, checks and rips up copper on the board open in KiCad's PCB editor while the human watches. It
 never saves: the human saves. The full contract is `docs/TOOLS.md` in the kicad-waymark repo.
 
+The engine routes one connection at a time, shortest first. It never moves parts, swaps pins or changes rules.
+**The big wins come from you noticing when one of those would help**, not from more search.
+
+## Before routing
+
+- **Start routing in a fresh session** if this one already carries schematic or placement history. Write a short
+  hand-off (board, rules, open groups, decisions so far) and start from that. Every turn re-reads the context.
+- **Keep a routing journal** next to the board: groups done, decisions, CHOICEs taken, open problems.
+- **Check net classes against the board's tightest gaps.** A Power width that can't pass between header pins or
+  fine-pitch pads will produce detours and via forests. Propose the fix to the human (a Board Setup edit) before
+  routing those nets.
+
+## Order of work
+
+Route in groups, most constrained first. Within that:
+1. High-current straps and Kelvin pairs, before anything that could take their corridors.
+2. Planes: zones (Konnect `add_zone`, decided with the human), then `refill_zones`, then plane fanout.
+3. Long inter-block lines of a fine-pitch IC **before** its local passives. Local parts packed against a pin row
+   wall in the far pins.
+4. Local links, decoupling, and the rest.
+
+Leave escape room on purpose: landmarks that keep a pair under an IC body, or a bus to one side, carry intent the
+engine doesn't have.
+
 ## The loop: plan, check, commit
 
-1. **Look first.** `board_status` (what is open, by net and connection) and `render` (the picture). Note the
-   tight spots: connector escapes, reversed buses, via fields, necks between parts. Route the most constrained
-   group first; the easy ones fit around it.
-2. **Plan without writing.** `route_batch(dry_run=true)` on a group. Read every BLOCKED refusal's `cause`:
-   - `order`: an earlier connection of the call is in the way: reorder, or rip up the route it names;
+1. **Look.** `board_status(nets=…)` and `render(region=…, nets=…)` cropped to the area you care about.
+2. **Plan without writing.** `route_batch(dry_run=true)` on 3–6 long connections, or more short ones (bigger
+   batches hit the 120 s call limit and leave connections NOT_TRIED). Set `time_budget_s` on each connection; the
+   call-level budget only caps the whole call. Read every BLOCKED `cause`:
+   - `order`: the refusal names the route in the way: reorder, or rip it up;
    - `landmark`: move that landmark out of the other item's clearance;
-   - `endpoint` / `layers`: check the pad and the allowed layers;
-   - `budget`: raise `time_budget_s` or add landmarks;
+   - `endpoint` / `layers`: check the pad, the allowed layers, and the width (fine-pitch pads need a narrower
+     per-connection `width`);
+   - `budget`: raise that connection's `time_budget_s`, or add landmarks;
    - `mask_aperture` / `drc`: read the problem and move the copper;
-   - `space`: add a landmark, allow another layer, or tell the human what blocks it.
-3. **Steer, don't fight.** `landmarks` pin the path (with `layer`, the via goes exactly there), `layers_after`
-   limits a leg to some layers, `lanes` are soft corridors for buses.
-4. **Commit.** Run the batch for real (each REACHED route is one undo step, `r<n>`), or commit a dry-run plan by
-   its `check_id` with `commit_copper(check_id=...)`: the id alone commits exactly that copper.
-5. **Copper the engine won't build** (nested buses, via fields): design it yourself, `check_copper`, then
-   `commit_copper(check_id=...)`. `ok_copper` is the verdict; the envelope's `ok` only says the call worked.
-6. **Verify with evidence.** After commits, `board_status` and `render`. Counts come from the replies, never memory.
-7. **Finish.** When the routing is done, `refill_zones` once, then `board_status` for the final count. Tell the
-   human what is done, what is open, and to save the board in KiCad.
+   - `space`: add a landmark, allow another layer, or look upstream (below).
+3. **Review the plan, not just the status.** REACHED means legal, not good. Render it: walls round a chip's other
+   pins, detours, stubs and via forests are common. Drop the bad ones.
+4. **Commit what you approved:** `commit_copper(check_id=[…])` commits exactly those planned routes, one undo
+   step per call. Commit nothing you haven't looked at.
+5. **Copper the engine won't build** (nested buses, via fields, plane fanout): design it yourself, `check_copper`,
+   then `commit_copper(check_id=…)`. Keep every segment at a multiple of 45°, and vias clear of other SMD pads.
+6. **Verify with evidence:** `board_status` after each group. Counts come from replies, never from memory.
+7. **Finish:** `refill_zones` once, then `board_status` for the final count. Tell the human what is done, what is
+   open, and to save in KiCad.
+
+## When a route is bad, look upstream
+
+A long detour, several vias, or two connections that wall each other in whichever goes first usually means the
+problem is not the route. Check, in order:
+- **Placement:** a part facing against the flow, a pad on the wrong side, passives packed against a pin row. A
+  small move or rotation (Konnect `set_component_placements` / `rotate_component`, then `score_placement`) often
+  replaces many vias. A 2-pad part rotated 180° is a free pin swap.
+- **Swappable pins:** a reversed bus (pin order on one side opposite to the other), interchangeable ESD channels,
+  MCU GPIOs with free pin maps. Propose the swap to the human with the expected gain; it may be a firmware change.
+  Schematic label swaps go through Konnect; when the nets already carry copper, the human applies them with F8.
+- **Net classes:** a width or via size too big for the gap it must pass.
+
+Rip up the affected copper first, make the change, re-route, longest lines first.
+
+## Useful parameters
+
+- Endpoints: `REF.PAD@x,y` picks one copy of a duplicated pad number; `to: "copper"` ends on the nearest copper
+  of the net (a cheap tee for buses, and a way out of pad-pitch knots: route from the far end); `to: {x, y,
+  layer}` ends on a point, e.g. a plane.
+- Per connection: `width`, `via: [diameter, drill]` (an array), `vias: false`, `layers`, `layers_after`,
+  `landmarks` (with `layer`, the via goes exactly there), `lanes` (soft corridors), `time_budget_s`.
+- `rip_up`: by `route_id`, by `items` (UUIDs, the precise tool), by `net` + `between` two pads (refused at branch
+  points; the error names the junction), or by `region` **always with a `nets` filter**. Dry-run a region rip
+  first.
 
 ## Rules
 
 - **Never waive DRC.** Never call a violation acceptable, never ask the engine to relax a rule. If a connection
-  can't be finished clean, report it to the human with the measurement (gap needed vs. available, the parts in
-  the way) and a proposed change (move a part, allow another layer, a rule change), and let the human decide.
-- **Rip up your own mistakes; don't draw around them.** If your earlier copper is in the way, badly placed, or
-  left a stub, `rip_up` it (`route_id`, or `net` + `between` two pads) and route again. A connection comes off
-  whole; locked items are never removed (`LOCKED` tells you which).
-- **CHOICE goes to the human.** A connection held as CHOICE has a via-free detour and a shorter route with vias.
-  Give the human both numbers (length, vias, `pours_cut`) and commit the pick with `commit_copper(check_id=...)`.
-- **POUR ISLANDS** in a reply means your copper cut a pour apart: tie the cut-off copper back (`to: "copper"`
-  reaches the nearest piece of the net) or move the route.
-- **EDITOR_BUSY** means the human has a tool or dialog open in KiCad. Say so once ("press Esc in KiCad"), keep
-  planning (dry runs and checks still work), and commit later. Don't retry in a loop.
-- **The human edits too.** On `board_changed`, call `board_status` before planning on.
-- **One board.** On WRONG_BOARD, stop and ask which board is meant.
-- **Point, don't describe.** `highlight` shows the human pads, tracks or vias until your next call;
-  "route between what I selected" is `get_selection`.
-- **Scripts** read the board from `snapshot_to_disk` (outside the project folder), never the saved file, which
-  may be stale.
+  can't be finished clean, report the measurement (gap needed vs. available, the parts in the way) and a proposed
+  change, and let the human decide.
+- **Rip up your own mistakes; don't draw around them.** Locked items are never removed (`LOCKED` names them).
+- **CHOICE goes to the human.** Give both options (length, vias, `pours_cut`); commit the pick with
+  `commit_copper(check_id=…)`. Collect a group's CHOICEs and ask once, unless the human wants each one.
+- **POUR ISLANDS** means your copper cut a pour: tie it back (`to: "copper"`) or move the route.
+- **EDITOR_BUSY**: say once "press Esc in KiCad", keep planning, commit later. No retry loops.
+- **The human edits too.** On `board_changed` or `footprints_moved`, call `board_status` before planning on.
+- **One board.** On WRONG_BOARD, stop and ask.
+- **Trust `board_status`.** A commit's `closes` list has been wrong; the status count is the truth.
+- **Point, don't describe.** `highlight` shows the human what you mean; "route between what I selected" is
+  `get_selection`.
+- **Scripts** read the board from `snapshot_to_disk` (outside the project folder), never the saved file.
+
+## Known limits
+
+Through vias only, walkaround (no shove), no arcs, no diff pairs or length tuning, pad-to-pad (tree-like nets
+via `to: "copper"`), custom DRC rules not modelled, net-tie footprints treated as obstacles, zones not created
+(use Konnect). `hygiene_short` and `pad_entry` warnings are usually cosmetic; act on them only when the render
+shows a real stub.
 
 ## Konnect beside Waymark
 
-Use Konnect (if installed) for the non-routing work: parts and footprints, nets and netclasses, design rules,
-the schematic, exports. Never use Konnect to draw, move or delete tracks and vias, to refill zones, to save, or
-to run DRC (its `run_drc` saves the user's file first): `board_status` and `check_copper` are the DRC here. The
-project's `.claude/settings.json` should deny those Konnect tools (see the repo's `examples/`).
+Use Konnect for the non-routing work: parts and placement, zones, nets and net classes, design rules, the
+schematic, exports. Never use Konnect to draw, move or delete tracks and vias, to refill zones, to save, or to run
+DRC (its `run_drc` saves the user's file first): `board_status` and `check_copper` are the DRC here. The project's
+`.claude/settings.json` should deny those Konnect tools (see the repo's `examples/`).
+
+## Long jobs
+
+For a large board, work group by group. Where the client supports it, give each group to a subagent with a tight
+brief (connections, rules, return format: committed route ids, open list, CHOICEs and BLOCKED with causes),
+**one at a time** since they share one live board. The coordinator keeps the decisions for the human: CHOICEs,
+pin swaps, placement and net-class changes.
