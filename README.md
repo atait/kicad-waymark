@@ -89,6 +89,11 @@ python tests/smoke_live.py            # or: WAYMARK_LIVE=1 python -m pytest test
 python tests/smoke_live.py --busy     # + EDITOR_BUSY: arm the router in KiCad when it asks, then Esc
 ```
 
+## Benchmarks
+
+- `bench/reply_sizes.py BOARD [--later BOARD2]` replays typical calls on a board copy (fake KiCad, real DRC) and
+  prints each reply's size.
+
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Alex Tait.

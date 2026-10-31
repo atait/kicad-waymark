@@ -934,3 +934,133 @@ def test_a6_gate_run_routes_have_no_short_segments(tmp_path, case, conns):
     for i, t in enumerate(r['tracks']):
         reaches_pad = i in (0, len(r['tracks']) - 1)
         assert reaches_pad or math.hypot(t['x2'] - t['x1'], t['y2'] - t['y1']) >= t['width'] - 1e-9, t
+
+
+# ----------------------------------------------------------------------------- Part E: board-wide grids
+def _reference_free(rt):
+    """The search grid as Router.build_grid drew it before the grids were shared: per route, the other nets'
+    items grouped by required clearance, unioned and grown, on the shared grid's nodes."""
+    from shapely.geometry import Point as P
+    from shapely.ops import unary_union as U
+    s, margin = rt.step, rt.margin
+    X, Y = np.meshgrid(rt.gx0 + s * np.arange(rt.nx), rt.gy0 + s * np.arange(rt.ny))
+    X, Y = X.ravel(), Y.ravel()
+    other = [it for it in rt.b.items if it.net != rt.net]
+    free = {}
+    for l in rt.layers:
+        items = [it for it in other if l in it.layers]
+        ok = O.shapely.contains_xy(rt.b.outline.buffer(-(rt.edge + rt.b.edge_sag + rt.w / 2 + margin)), X, Y)
+        for cval in {rt.need(it) for it in items}:
+            grp = [it.geom for it in items if rt.need(it) == cval]
+            ok &= ~O.shapely.contains_xy(U(grp).buffer(cval + rt.w / 2 + margin, 8), X, Y)
+        for h in (h for h in rt.b.holes if h[4]):
+            hz = P(h[0], h[1]).buffer(h[2] / 2).buffer(rt.b.hole_clearance(h) + rt.w / 2 + margin)
+            ok &= ~O.shapely.contains_xy(hz, X, Y)
+        free[l] = ok
+    via = O.shapely.contains_xy(rt.b.outline.buffer(-(rt.edge + rt.b.edge_sag + rt.vd / 2 + margin)), X, Y)
+    for cval in {rt.need(it) for it in other}:
+        grp = [it.geom for it in other if rt.need(it) == cval]
+        via &= ~O.shapely.contains_xy(U(grp).buffer(cval + rt.vd / 2 + margin, 8), X, Y)
+    if not rt.smd_same.is_empty:
+        via &= ~O.shapely.contains_xy(rt.smd_same.buffer(rt.vd / 2 + margin), X, Y)
+    hz = U([P(h[0], h[1]).buffer(h[2] / 2) for h in rt.b.holes]).buffer(rt.h2h + rt.vdr / 2 + margin)
+    via &= ~O.shapely.contains_xy(hz, X, Y)
+    for h in (h for h in rt.b.holes if h[4]):
+        via &= ~O.shapely.contains_xy(P(h[0], h[1]).buffer(h[2] / 2).buffer(rt.b.hole_clearance(h) + rt.vd / 2 + margin), X, Y)
+    return free, via
+
+
+np = O.np
+
+
+def _mixed_board(tmp_path, name='g'):
+    """Two nets of different classes, SMD and THT pads, tracks on both layers, an NPTH hole."""
+    pro = json.loads(json.dumps(PRO))
+    pro['net_settings']['classes'].append({'name': 'Wide', 'clearance': 0.35, 'track_width': 0.5,
+                                           'via_diameter': 0.8, 'via_drill': 0.4})
+    pro['net_settings']['netclass_patterns'] = [{'netclass': 'Wide', 'pattern': 'PWR'}]
+    items = [footprint('U1', 5, 5, [pad(k, 'smd', 'rect', 0, (k - 2) * 0.65, 1.2, 0.4, n)
+                                    for k, n in ((1, 'A'), (2, 'B'), (3, 'PWR'), (4, 'A'))]),
+             footprint('J1', 14, 10, [pad(1, 'thru_hole', 'circle', 0, 0, 1.6, 1.6, 'A', '"*.Cu"'),
+                                      pad(2, 'thru_hole', 'circle', 0, 2.54, 1.6, 1.6, 'PWR', '"*.Cu"')]),
+             footprint('H1', 10, 16, [pad('', 'np_thru_hole', 'circle', 0, 0, 1.0, 1.0, '', '"*.Cu"', '(drill 1.0)')]),
+             footprint('H2', 16, 4, [pad('', 'np_thru_hole', 'circle', 0, 0, 1.0, 1.0, '', '"*.Cu"',
+                                         '(drill 1.0) (clearance 1.5)')]),
+             segment(5, 6.3, 12, 6.3, 'B'), segment(8, 2, 8, 14, 'PWR', 'B.Cu', 0.5)]
+    return O.Board(str(make_board(tmp_path, items, pro=pro, name=name)))
+
+
+@pytest.mark.parametrize('net,w', [('A', 0.2), ('PWR', 0.5), ('B', 0.3)])
+def test_e_shared_grid_equals_the_per_route_grid(tmp_path, net, w):
+    b = _mixed_board(tmp_path)
+    for n in ('A', 'B', 'PWR'):                       # other nets' routers first: the grids are shared
+        router(b, n).build_grid()
+    rt = router(b, net, w)
+    rt.build_grid()
+    free, via = _reference_free(rt)
+    for l in rt.layers:
+        assert (np.frombuffer(rt.free[l], bool) == free[l]).all(), l
+    assert (np.frombuffer(rt.viaok, bool) == via).all()
+
+
+def test_e_grids_follow_added_routes_exactly(tmp_path):
+    """A grid built before a route was added, then updated, equals one built after it."""
+    b1, b2 = _mixed_board(tmp_path, 'g1'), _mixed_board(tmp_path, 'g2')
+    router(b1, 'A').build_grid()                      # b1's grids exist before the route
+    route = ([{'layer': 'F.Cu', 'x1': 2, 'y1': 12, 'x2': 12, 'y2': 12, 'width': 0.5}], [{'x': 12, 'y': 12, 'size': 0.8, 'drill': 0.4}])
+    for b in (b1, b2):
+        b.add_route('PWR', *route, name='p')
+    r1, r2 = router(b1, 'A'), router(b2, 'A')
+    r1.build_grid()
+    r2.build_grid()
+    assert all(r1.free[l] == r2.free[l] for l in r1.layers) and r1.viaok == r2.viaok
+    free, via = _reference_free(r1)
+    assert all((np.frombuffer(r1.free[l], bool) == free[l]).all() for l in r1.layers)
+    assert (np.frombuffer(r1.viaok, bool) == via).all()
+
+
+def test_e_a_nets_own_copper_is_free_only_for_it(tmp_path):
+    b = _mixed_board(tmp_path)
+    ra, rb = router(b, 'A'), router(b, 'B')
+    ra.build_grid()
+    rb.build_grid()
+    i = round((6.3 - ra.gy0) / ra.step) * ra.nx + round((10 - ra.gx0) / ra.step)     # on B's track
+    assert ra.free['F.Cu'][i] == 0 and rb.free['F.Cu'][i] == 1
+
+
+def _min_hole_pro(min_hole=0.3):
+    pro = json.loads(json.dumps(PRO))
+    pro['board']['design_settings']['rules']['min_through_hole_diameter'] = min_hole
+    pro['net_settings']['classes'][0]['via_drill'] = 0.2
+    return pro
+
+
+def test_e_a_via_under_the_board_minimum_hole_is_never_placed(tmp_path):
+    """The Default class's via drill (0.2) is under the board's minimum hole (0.3): the route goes without vias,
+    and says so; a route that needs a via is refused, with the same reason. (PiPlexer56 L2: DRC
+    drill_out_of_range on such vias was a FALSE-OK.)"""
+    wall = [segment(10, 0, 10, 20, 'X')]                # F.Cu wall between the pads; B.Cu is free
+    items = [footprint('R1', 5, 10, [pad(1, 'smd', 'rect', 0, 0, 1, 1, 'A')]),
+             footprint('R2', 15, 10, [pad(1, 'smd', 'rect', 0, 0, 1, 1, 'A')])] + wall
+    b = O.Board(str(make_board(tmp_path, items, pro=_min_hole_pro())))
+    res, _ = O.route_one(b, {'from': 'R1.1', 'to': 'R2.1'}, {}, None)
+    assert res['status'] == 'unreachable' and res['vias'] == []
+    assert 'under the board minimum hole 0.3' in res['refusal']['note'] and res['refusal']['allowed']['vias'] is False
+    res, _ = O.route_one(b, {'from': 'R1.1', 'to': 'R2.1', 'via': [0.6, 0.3]}, {}, None)
+    assert res['status'] == 'ok' and res['via_count'] == 2
+    chk = O.check_plan(O.Board(str(make_board(tmp_path, items, pro=_min_hole_pro(), name='c'))),
+                       [{'net': 'A', 'tracks': [], 'vias': [{'x': 7, 'y': 10, 'size': 0.6, 'drill': 0.2}]}])
+    assert any('minimum hole' in p['message'] for p in chk['routes'][0]['problems'])
+
+
+def test_e_an_npth_holds_copper_off_by_its_own_clearance(tmp_path):
+    """An NPTH with a local clearance (1.5) keeps tracks and vias that far from its hole, not just the board's hole
+    clearance (PiPlexer56 L2: DRC hole_clearance "pad clearance 1.5240 mm" was a FALSE-OK)."""
+    items = [footprint('H1', 10, 10, [pad('', 'np_thru_hole', 'circle', 0, 0, 1.0, 1.0, '', '"*.Cu"',
+                                          '(drill 1.0) (clearance 1.5)')]),
+             footprint('R1', 5, 10, [pad(1, 'smd', 'rect', 0, 0, 1, 1, 'A')])]
+    b = O.Board(str(make_board(tmp_path, items)))
+    rt = router(b, 'A')
+    assert rt.seg_blocks('F.Cu', (5, 11.6), (15, 11.6))         # 1.1 mm from the hole's edge: too close
+    assert not rt.seg_blocks('F.Cu', (5, 12.2), (15, 12.2))     # 1.6 mm
+    assert rt.via_blocks((10, 12.0)) and not rt.via_blocks((10, 12.9))

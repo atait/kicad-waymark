@@ -233,10 +233,10 @@ def test_d7_held_as_choice_then_chosen_with_commit_copper(lshm):
     check_route_keys(r)
     assert env['connections'][0]['committed'] and len(lshm.live.commits) == 1
     assert r['status'] == 'CHOICE' and r['choice'] == 'held' and not r['committed']
-    assert r['via_count'] == 1 and r['length_mm'] == pytest.approx(8.783)
+    assert r['via_count'] == 1 and r['length_mm'] == pytest.approx(8.792)     # 8.783 on the per-route grids
     vf = r['via_free']
-    assert vf['status'] == 'found, not used' and vf['length_mm'] == pytest.approx(142.04) and vf['route']['tracks']
-    assert vf['pours_cut'] and 'CHOICE J5.39 -> J1.20 (via-free 142.04 mm vs 8.783 mm with 1 via)' in env['summary']
+    assert vf['status'] == 'found, not used' and vf['length_mm'] == pytest.approx(141.874) and vf['route']['tracks']
+    assert vf['pours_cut'] and 'CHOICE J5.39 -> J1.20 (via-free 141.874 mm vs 8.792 mm with 1 via)' in env['summary']
     env2, _ = call(lshm, 'commit_copper', net=r['net'], tracks=r['tracks'], vias=r['vias'])   # the agent picks the default
     assert env2['status'] == 'COMMITTED'
 

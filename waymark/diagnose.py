@@ -84,10 +84,11 @@ class Space:
                     best = (it.label, it, round(gap, 4), need)
             if best:
                 return best
-        for hx, hy, hd, lab, _ in self.npth:
+        for h in self.npth:
+            hx, hy, hd, lab, _ = h
             gap = line.distance(Point(hx, hy)) - hd / 2 - w / 2
-            if gap < self.b.rules['hole'] - TOL:
-                return (lab, None, round(gap, 4), self.b.rules['hole'])
+            if gap < self.b.hole_clearance(h) - TOL:
+                return (lab, None, round(gap, 4), self.b.hole_clearance(h))
         return None
 
     def via_block(self, p, vd, vdr, nets, c):
@@ -108,10 +109,16 @@ class Space:
                 best = (it.label, it, round(gap, 4), need)
         if best:
             return best
-        for hx, hy, hd, lab, _ in self.b.holes:
+        for h in self.b.holes:
+            hx, hy, hd, lab, npth = h
             dd = math.hypot(hx - p[0], hy - p[1])
             if dd > 1e-6 and dd - hd / 2 - vdr / 2 < self.b.rules['hole_to_hole'] - TOL:
                 return (f'hole-to-hole to {lab}', None, round(dd - hd / 2 - vdr / 2, 4), self.b.rules['hole_to_hole'])
+            if npth and dd - hd / 2 - vd / 2 < self.b.hole_clearance(h) - TOL:
+                return (f'hole clearance to {lab}', None, round(dd - hd / 2 - vd / 2, 4), self.b.hole_clearance(h))
+        size = self.b.via_size_problem(vd, vdr)
+        if size:
+            return (size, None, 0.0, 0.0)
         return None
 
 

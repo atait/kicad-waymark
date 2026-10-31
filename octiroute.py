@@ -145,7 +145,7 @@ VALIDATION
     pinned waypoints; refusals; via-free attempts; on the corpus, the 8 legs octiroute used to miss
     (FFC-ride, LSHM-breakout) route on the original's layers with its via count, KiCad DRC clean.
 """
-__version__ = '2.0'      # plan schema 2
+__version__ = '2.1'      # plan schema 2; 2.1: board-wide shared grids
 
 import argparse
 import heapq
@@ -159,7 +159,7 @@ import time
 import numpy as np
 import shapely
 from shapely import affinity
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import polygonize, unary_union
 from shapely.prepared import prep
 from shapely.strtree import STRtree
@@ -408,6 +408,7 @@ class Board:
         root = parse_sexpr(open(path).read())
         self.copper = [c[1] for c in kid(root, 'layers')[1:] if isinstance(c, list) and len(c) > 1 and str(c[1]).endswith('.Cu')]
         self.items, self.keepouts, self.holes, self.pads, self.warnings = [], [], [], {}, []
+        self.hole_local = {}     # (x, y) of an NPTH -> its local clearance (pad or footprint override)
         self.pads_all = {}       # REF.PAD -> every pad with that name (pad numbers can repeat)
         self._fill_nodes, self._fills = [], None     # zone fills, built on demand for copper_under()
         self.zones = []          # copper zones (not rule areas): {net, layers, outline, clearance, name}
@@ -489,6 +490,9 @@ class Board:
                 if ptype == 'np_thru_hole':
                     if drill:
                         self.holes.append((bx, by, drill, f'{ref} NPTH', True))
+                        lc = local_clearance(pad, f'pad {ref} NPTH') or fp_local
+                        if lc:                     # KiCad holds copper off an NPTH by its local clearance too
+                            self.hole_local[(round(bx, 4), round(by, 4))] = lc[0]
                     continue
                 if drill:
                     self.holes.append((bx, by, drill, f'{ref}.{num}', False))
@@ -615,7 +619,8 @@ class Board:
         self.edge_sag = edge_sag
         # rules
         self.rules = {'clearance': 0.2, 'edge': 0.5, 'hole': 0.25, 'hole_to_hole': 0.25, 'min_clearance': 0.0,
-                      'width': 0.2, 'via_d': 0.6, 'via_drill': 0.3, 'net_class': {}, 'mask_clearance': 0.0}
+                      'width': 0.2, 'via_d': 0.6, 'via_drill': 0.3, 'net_class': {}, 'mask_clearance': 0.0,
+                      'min_hole': 0.0, 'min_via_d': 0.0, 'min_annular': 0.0}
         pro = os.path.splitext(path)[0] + '.kicad_pro'
         dru = os.path.splitext(path)[0] + '.kicad_dru'
         self.model = {'clearance': 'pairwise: the larger of the two items\' clearances (netclass, or a local '
@@ -633,6 +638,9 @@ class Board:
             self.rules['hole'] = r.get('min_hole_clearance', 0.25)
             self.rules['hole_to_hole'] = r.get('min_hole_to_hole', 0.25)
             self.rules['mask_clearance'] = r.get('solder_mask_to_copper_clearance', 0.0) or 0.0
+            self.rules['min_hole'] = r.get('min_through_hole_diameter', 0.0) or 0.0
+            self.rules['min_via_d'] = r.get('min_via_diameter', 0.0) or 0.0
+            self.rules['min_annular'] = r.get('min_via_annular_width', 0.0) or 0.0
             classes = {c['name']: c for c in p.get('net_settings', {}).get('classes', [])}
             if classes:
                 self.rules['clearance'] = max(c.get('clearance', 0.2) for c in classes.values())
@@ -643,6 +651,46 @@ class Board:
             self.rules['patterns'] = p.get('net_settings', {}).get('netclass_patterns') or []
         for it in self.items:
             it.own = self.own_clearance(it)
+        self._index = None          # ItemIndex: STRtrees shared by every Router on this board
+        self._grids = {}            # SharedGrid per profile (track width, clearances, relax, step; via size)
+
+    def index(self):
+        if self._index is None:
+            self._index = ItemIndex(self)
+        return self._index
+
+    GRIDS = 8                       # profiles kept per board (a big board's profile is tens of MB)
+
+    def grid(self, key, make):
+        g = self._grids.pop(key, None)              # most recently used last
+        if g is None:
+            g = make()
+        self._grids[key] = g
+        while len(self._grids) > self.GRIDS:
+            self._grids.pop(next(iter(self._grids)))
+        return g
+
+    def hole_clearance(self, h):
+        """Copper-to-hole clearance of an NPTH hole (x, y, drill, label, npth): the board's hole clearance, or the
+        hole's own local clearance when larger."""
+        return max(self.rules['hole'], self.hole_local.get((round(h[0], 4), round(h[1], 4)), 0.0))
+
+    def via_size_problem(self, d, drill):
+        """Why a through via of this size breaks the board's minimums (Board Setup > Constraints), or None."""
+        r = self.rules
+        if drill < r['min_hole'] - 1e-6:
+            return f'via drill {drill:g} mm is under the board minimum hole {r["min_hole"]:g} mm'
+        if d < r['min_via_d'] - 1e-6:
+            return f'via diameter {d:g} mm is under the board minimum via diameter {r["min_via_d"]:g} mm'
+        if (d - drill) / 2 < r['min_annular'] - 1e-6:
+            return f'via annular ring {(d - drill) / 2:g} mm is under the board minimum {r["min_annular"]:g} mm'
+        return None
+
+    def max_item_clearance(self):
+        n = len(self.items)
+        if getattr(self, '_max_own', (None,))[0] != n:
+            self._max_own = (n, max([it.own[0] for it in self.items if it.own] + [0.0]))
+        return self._max_own[1]
 
     @staticmethod
     def _edge_sag(g):
@@ -829,6 +877,208 @@ class Board:
             it.own, it.route = self.own_clearance(it), name
 
 
+# ----------------------------------------------------------------------------- shared search structures
+class ItemIndex:
+    """STRtrees over the board's items, per copper layer and over all layers, shared by every Router on the
+    board. Items added since the trees were built (planned routes) are kept as a short tail, checked by bounding
+    box, and folded into new trees when the tail grows."""
+    TAIL = 200
+
+    def __init__(self, board):
+        self.b = board
+        self.build()
+
+    def build(self):
+        items = list(self.b.items)
+        self.n = len(items)
+        self.trees = {l: [it for it in items if l in it.layers] for l in self.b.copper}
+        self.trees['all'] = items
+        self.trees = {k: (STRtree([it.geom for it in v]) if v else None, v) for k, v in self.trees.items()}
+
+    def view(self, key, net):
+        if len(self.b.items) - self.n > self.TAIL:
+            self.build()
+        tree, items = self.trees[key]
+        tail = [it for it in self.b.items[self.n:] if key == 'all' or key in it.layers]
+        v = NetView(tree, items, tail, net)
+        return v, v.items
+
+
+class NetView:
+    """An STRtree-like view of the board's items without one net's own: query(g) returns indices into .items
+    (the tree's items, then the tail) of the items of other nets whose bounding box meets g's."""
+
+    def __init__(self, tree, items, tail, net):
+        self.tree, self.net, self.n = tree, net, len(items)
+        self.items = items + tail if tail else items
+        self.tail = [(self.n + k, it.geom.bounds) for k, it in enumerate(tail)]
+
+    def query(self, g):
+        net, items = self.net, self.items
+        out = [int(i) for i in self.tree.query(g) if items[i].net != net] if self.tree is not None else []
+        if self.tail:
+            x1, y1, x2, y2 = g.bounds
+            out += [k for k, (a, b, c, d) in self.tail if a <= x2 and c >= x1 and b <= y2 and d >= y1
+                    and items[k].net != net]
+        return out
+
+
+def need_value(b, it, own_c, override, extra, relax):
+    """Router.need() for any profile: the edge-to-edge gap our copper (own clearance own_c) keeps from it."""
+    if it.clr == 'hole':
+        v = b.rules['hole']
+    elif it.kind == 'mask_aperture':
+        v = b.rules['mask_clearance'] + extra
+    elif override is not None:
+        v = override + extra
+    else:
+        v = max(own_c, (it.own or b.own_clearance(it))[0], b.rules['min_clearance']) + extra
+    return max(v - relax, 0.0)
+
+
+class SharedGrid:
+    """A board-wide search grid for one profile, built once per board and kept up to date as routes are added.
+
+    Track grids ('track': width, the net's own clearance, extra, relax, step): per copper layer, how many items
+    cover each node with their clearance zone (the item grown by the pairwise clearance, half the width and the
+    grid margin, as Router.build_grid always drew it), plus a static mask (inside the board edge, outside track
+    keepouts and NPTH hole clearances). Via grids ('via': via size and drill, …): the same over all layers, and
+    the holes' hole-to-hole zones. A node is free for a net when every item covering it is the net's own: the
+    Router subtracts a count of its own items (own_counts), so one grid serves every net of the profile, and
+    the pairwise netclass clearance is exact because the profile fixes the net's side of each pair.
+    The origin is fixed at the board's lower-left corner in grid steps, so grids are shared; the endpoints are
+    joined to the grid by exact hops."""
+
+    def __init__(self, board, rt, kind):
+        b, s = board, rt.step
+        self.b, self.kind, self.step = b, kind, s
+        self.own_c, self.override, self.extra, self.relax = rt.own[0], rt.override, rt.extra, rt.relax
+        minx, miny, maxx, maxy = b.outline.bounds
+        i0, i1 = math.floor(minx / s), math.ceil(maxx / s)
+        j0, j1 = math.floor(miny / s), math.ceil(maxy / s)
+        self.gx0, self.gy0, self.nx, self.ny = i0 * s, j0 * s, i1 - i0 + 1, j1 - j0 + 1
+        clr = (rt.override if rt.override is not None else rt.own[0]) + rt.extra
+        infl = clr + rt.w / 2
+        self.margin = (s * SQ2) ** 2 / (8 * max(infl, 0.05)) + 0.002      # sagitta between grid nodes
+        self.half = rt.w / 2 if kind == 'track' else rt.vd / 2
+        self.vdr = rt.vdr
+        self.counts, self.static = {}, {}
+        self.applied = 0                 # items of b.items drawn into every layer built so far
+        self.holes_n, self.hole_count = 0, None
+        self._xy = None
+        self.built_s = 0.0               # seconds spent building layers (shared by the batch, not one route's)
+
+    def xy(self):
+        if self._xy is None:
+            X, Y = np.meshgrid(self.gx0 + self.step * np.arange(self.nx), self.gy0 + self.step * np.arange(self.ny))
+            self._xy = (X.ravel(), Y.ravel())
+        return self._xy
+
+    TILE = 64                        # nodes: a long thin item is drawn tile by tile, not over its whole box
+
+    def _draw(self, arr, geom, r, sign=1):
+        """Add sign to every node within r of geom."""
+        g = geom.buffer(r, 8)
+        x1, y1, x2, y2 = g.bounds
+        s = self.step
+        i1, i2 = max(0, math.ceil((x1 - self.gx0) / s)), min(self.nx - 1, math.floor((x2 - self.gx0) / s))
+        j1, j2 = max(0, math.ceil((y1 - self.gy0) / s)), min(self.ny - 1, math.floor((y2 - self.gy0) / s))
+        if i2 < i1 or j2 < j1:
+            return
+        T = self.TILE
+        tiles = [(j1, j2, i1, i2)]
+        if (i2 - i1 + 1) * (j2 - j1 + 1) > 4 * T * T:
+            pg = prep(g)
+            tiles = [(ja, min(ja + T - 1, j2), ia, min(ia + T - 1, i2)) for ja in range(j1, j2 + 1, T)
+                     for ia in range(i1, i2 + 1, T)]
+            tiles = [t for t in tiles if pg.intersects(box(self.gx0 + s * t[2], self.gy0 + s * t[0],
+                                                           self.gx0 + s * t[3], self.gy0 + s * t[1]))]
+        A = arr.reshape(self.ny, self.nx)
+        for ja, jb, ia, ib in tiles:
+            X, Y = np.meshgrid(self.gx0 + s * np.arange(ia, ib + 1), self.gy0 + s * np.arange(ja, jb + 1))
+            hit = shapely.contains_xy(g, X, Y)
+            if hit.any():
+                A[ja:jb + 1, ia:ib + 1][hit] += sign
+
+    def _reach(self, it):
+        return need_value(self.b, it, self.own_c, self.override, self.extra, self.relax) + self.half + self.margin
+
+    def _on(self, key, it):
+        return key == 'all' or key in it.layers
+
+    def count_layer(self, key, rt=None):
+        """The count array of a layer ('all' for vias), built on first use (budget-checked) and current."""
+        if key not in self.counts:
+            t0 = time.perf_counter()
+            b = self.b
+            X, Y = self.xy()
+            if key == 'all':
+                inside = b.outline.buffer(-(b.rules['edge'] + b.edge_sag + self.half + self.margin))
+                ok = shapely.contains_xy(inside, X, Y)
+                ko = unary_union([k['geom'] for k in b.keepouts if k['vias']])
+                if not ko.is_empty:
+                    ok &= ~shapely.contains_xy(ko.buffer(self.half + self.margin), X, Y)
+                ok &= ~self._npth_zone(X, Y)
+            else:
+                inside = b.outline.buffer(-(b.rules['edge'] + b.edge_sag + self.half + self.margin))
+                ok = shapely.contains_xy(inside, X, Y)
+                ko = unary_union([k['geom'] for k in b.keepouts if k['tracks'] and key in k['layers']])
+                if not ko.is_empty:
+                    ok &= ~shapely.contains_xy(ko.buffer(self.half + self.margin), X, Y)
+                ok &= ~self._npth_zone(X, Y)
+            cnt = np.zeros(self.nx * self.ny, dtype=np.int16)
+            for it in b.items[:self.applied]:
+                if self._on(key, it):
+                    self._draw(cnt, it.geom, self._reach(it))
+            self.counts[key], self.static[key] = cnt, ok
+            self.built_s += time.perf_counter() - t0
+        return self.counts[key]
+
+    def _npth_zone(self, X, Y):
+        """Nodes too close to an NPTH hole: its hole clearance (or local override) plus half our width."""
+        out = np.zeros(len(X), dtype=bool)
+        by = {}
+        for h in (h for h in self.b.holes if h[4]):
+            by.setdefault(self.b.hole_clearance(h), []).append(Point(h[0], h[1]).buffer(h[2] / 2))
+        for c, disks in by.items():
+            out |= shapely.contains_xy(unary_union(disks).buffer(c + self.half + self.margin), X, Y)
+        return out
+
+    def update(self, rt=None):
+        """Draw the items added to the board since (planned routes) into every layer built so far."""
+        items = self.b.items
+        if self.applied == 0 and not self.counts:
+            self.applied = len(items)             # nothing built yet: layers draw every item when first used
+            return
+        for it in items[self.applied:]:
+            for key, cnt in self.counts.items():
+                if self._on(key, it):
+                    self._draw(cnt, it.geom, self._reach(it))
+        self.applied = len(items)
+
+    def own_counts(self, rt, keys):
+        """Per layer, how many of the router's own net's items cover each node (drawn as count_layer does)."""
+        out = {key: np.zeros(self.nx * self.ny, dtype=np.int16) for key in keys}
+        for it in self.b.items[:self.applied]:
+            if it.net == rt.net:
+                for key in keys:
+                    if self._on(key, it):
+                        self._draw(out[key], it.geom, self._reach(it))
+        return out
+
+    def holes_layer(self, rt=None):
+        """Vias: how many holes' hole-to-hole zones cover each node (any net: the rule is between holes)."""
+        t0 = time.perf_counter()
+        if self.hole_count is None:
+            self.hole_count = np.zeros(self.nx * self.ny, dtype=np.int16)
+        for h in self.b.holes[self.holes_n:]:
+            self._draw(self.hole_count, Point(h[0], h[1]).buffer(h[2] / 2), self.b.rules['hole_to_hole'] + self.vdr / 2
+                       + self.margin)
+        self.holes_n = len(self.b.holes)
+        self.built_s += time.perf_counter() - t0
+        return self.hole_count
+
+
 # ----------------------------------------------------------------------------- the router
 class BudgetExceeded(Exception):
     """The call's wall-time budget ran out (raised between grid-building steps)."""
@@ -905,12 +1155,9 @@ class Router:
         self.allow_via_in_pad = allow_via_in_pad
         self.deadline = None             # perf_counter() time after which A* gives up (bounded attempts)
         self.nodes = None                # NodeBudget shared by the call's searches, or None
-        other = [it for it in b.items if it.net != net]
-        self.trees = {}
-        for l in b.copper:
-            items = [it for it in other if l in it.layers]
-            self.trees[l] = (STRtree([it.geom for it in items]) if items else None, items)
-        self.tree_all = (STRtree([it.geom for it in other]) if other else None, other)
+        ix = b.index()                    # the board's STRtrees, shared; views leave this net's own items out
+        self.trees = {l: ix.view(l, net) for l in b.copper}
+        self.tree_all = ix.view('all', net)
         self.npth = [h for h in b.holes if h[4]]
         self._outline = prep(b.outline)
         self._boundary = b.outline.boundary
@@ -978,8 +1225,12 @@ class Router:
         return max(self.rule(it)[0] - self.relax, 0.0)
 
     def max_need(self):
+        """An upper bound of need() over the board's items: how far to look for a blocker."""
         if not hasattr(self, '_max_need'):
-            self._max_need = max([self.need(it) for it in self.tree_all[1]] + [self.clr, self.b.rules['hole']])
+            r = self.b.rules
+            own = self.override if self.override is not None else max(self.own[0], self.b.max_item_clearance(),
+                                                                     r['min_clearance'])
+            self._max_need = max(own + self.extra, r['hole'], r['mask_clearance'] + self.extra, self.clr)
         return self._max_need
 
     def edge_ok(self, g, half):
@@ -1017,10 +1268,12 @@ class Router:
             out.append(('keepout', None, line.distance(ko) - self.w / 2, 0.0))
             if first:
                 return out
-        for hx, hy, hd, lab, _ in self.npth:
+        for h in self.npth:
+            hx, hy, hd, lab, _ = h
             gap = line.distance(Point(hx, hy)) - hd / 2 - self.w / 2
-            if gap < self.hclr - CLEARANCE_TOL:
-                out.append((lab, None, gap, self.hclr))
+            need = self.b.hole_clearance(h)
+            if gap < need - CLEARANCE_TOL:
+                out.append((lab, None, gap, need))
                 if first:
                     return out
         return out
@@ -1050,12 +1303,22 @@ class Router:
                     out.append((it.label, it, gap, need))
                     if first:
                         return out
-        for hx, hy, hd, lab, _ in self.b.holes:
+        for h in self.b.holes:
+            hx, hy, hd, lab, npth = h
             dd = math.hypot(hx - p[0], hy - p[1])
             if dd > 1e-6 and dd - hd / 2 - self.vdr / 2 < self.h2h - CLEARANCE_TOL:
                 out.append((f'hole-to-hole to {lab}', None, dd - hd / 2 - self.vdr / 2, self.h2h))
                 if first:
                     return out
+            if npth and dd - hd / 2 - self.vd / 2 < self.b.hole_clearance(h) - CLEARANCE_TOL:
+                out.append((f'hole clearance to {lab}', None, dd - hd / 2 - self.vd / 2, self.b.hole_clearance(h)))
+                if first:
+                    return out
+        size = self.b.via_size_problem(self.vd, self.vdr)
+        if size:
+            out.append((size, None, 0.0, 0.0))
+            if first:
+                return out
         if not self.ko_via.is_empty and pt.distance(self.ko_via) < self.vd / 2 - EPS:
             out.append(('via keepout', None, pt.distance(self.ko_via) - self.vd / 2, 0.0))
             if first:
@@ -1083,57 +1346,49 @@ class Router:
         if self.deadline is not None and time.perf_counter() > self.deadline:
             raise BudgetExceeded()
 
-    def build_grid(self, origin):
+    def grid_key(self):
+        """What the track grid depends on besides the board: the profile SharedGrid is keyed by."""
+        return ('track', self.step, round(self.w, 6), round(self.own[0], 6), self.override, round(self.extra, 6),
+                round(self.relax, 6))
+
+    def via_key(self):
+        return ('via', self.step, round(self.w, 6), round(self.vd, 6), round(self.vdr, 6), round(self.own[0], 6), self.override,
+                round(self.extra, 6), round(self.relax, 6))
+
+    def build_grid(self, origin=None):
+        """The search grid: the board-wide grids of this profile (shared by every route on this board and updated
+        as routes are added; SharedGrid), less this net's own items. `origin` is ignored: the grid is the
+        board's, so the endpoints are joined to it by exact hops (connections())."""
         self._check_budget()
         s = self.step
-        minx, miny, maxx, maxy = self.b.outline.bounds
-        ox, oy = origin
-        i0, i1 = math.floor((minx - ox) / s), math.ceil((maxx - ox) / s)
-        j0, j1 = math.floor((miny - oy) / s), math.ceil((maxy - oy) / s)
-        self.gx0, self.gy0, self.nx, self.ny = ox + i0 * s, oy + j0 * s, i1 - i0 + 1, j1 - j0 + 1
-        infl = self.clr + self.w / 2
-        margin = (s * SQ2) ** 2 / (8 * max(infl, 0.05)) + 0.002      # sagitta between grid nodes
-        self.margin = margin
-        xs = self.gx0 + s * np.arange(self.nx)
-        ys = self.gy0 + s * np.arange(self.ny)
-        X, Y = np.meshgrid(xs, ys)
-        X, Y = X.ravel(), Y.ravel()
-        board_t = self.b.outline.buffer(-(self.edge + self.b.edge_sag + self.w / 2 + margin))
+        tg = self.b.grid(self.grid_key(), lambda: SharedGrid(self.b, self, 'track'))
+        vg = self.b.grid(self.via_key(), lambda: SharedGrid(self.b, self, 'via')) \
+            if self.allow_vias and len(self.layers) > 1 else None
+        built0 = tg.built_s + (vg.built_s if vg else 0.0)
+        tg.update(self)
+        self.gx0, self.gy0, self.nx, self.ny, self.margin = tg.gx0, tg.gy0, tg.nx, tg.ny, tg.margin
+        own = tg.own_counts(self, self.layers)
         self.free = {}
         for l in self.layers:
-            _, items = self.trees[l]
-            ok = shapely.contains_xy(board_t, X, Y)
-            for cval in {self.need(it) for it in items}:
-                grp = [it.geom for it in items if self.need(it) == cval]
-                obst = unary_union(grp).buffer(cval + self.w / 2 + margin, 8)
-                ok &= ~shapely.contains_xy(obst, X, Y)
-                self._check_budget()
-            ko = self.ko_track[l]
-            if not ko.is_empty:
-                ok &= ~shapely.contains_xy(ko.buffer(self.w / 2 + margin), X, Y)
-            if self.npth:
-                hz = unary_union([Point(h[0], h[1]).buffer(h[2] / 2) for h in self.npth]).buffer(self.hclr + self.w / 2 + margin)
-                ok &= ~shapely.contains_xy(hz, X, Y)
+            cnt = tg.count_layer(l, self)
+            ok = tg.static[l] & (cnt == own[l])
             self.free[l] = ok.tobytes()
         self.viaok = None
-        if self.allow_vias and len(self.layers) > 1:
-            _, items = self.tree_all
-            ok = shapely.contains_xy(self.b.outline.buffer(-(self.edge + self.b.edge_sag + self.vd / 2 + margin)), X, Y)
-            for cval in {self.need(it) for it in items}:
-                grp = [it.geom for it in items if self.need(it) == cval]
-                ok &= ~shapely.contains_xy(unary_union(grp).buffer(cval + self.vd / 2 + margin, 8), X, Y)
-                self._check_budget()
+        if vg is not None:
+            vg.update(self)
+            cnt = vg.count_layer('all', self)
+            ok = vg.static['all'] & (vg.holes_layer(self) == 0) & (cnt == vg.own_counts(self, ['all'])['all'])
             if not self.allow_via_in_pad and not self.smd_same.is_empty:
-                ok &= ~shapely.contains_xy(self.smd_same.buffer(self.vd / 2 + margin), X, Y)
-            if self.b.holes:
-                hz = unary_union([Point(h[0], h[1]).buffer(h[2] / 2) for h in self.b.holes]).buffer(self.h2h + self.vdr / 2 + margin)
-                ok &= ~shapely.contains_xy(hz, X, Y)
-            if not self.ko_via.is_empty:
-                ok &= ~shapely.contains_xy(self.ko_via.buffer(self.vd / 2 + margin), X, Y)
+                X, Y = tg.xy()
+                ok &= ~shapely.contains_xy(self.smd_same.buffer(self.vd / 2 + vg.margin), X, Y)
             self.viaok = ok.tobytes()
+        shared = tg.built_s + (vg.built_s if vg else 0.0) - built0
+        if shared and self.deadline is not None:      # a board-wide grid serves the whole batch: not this route's time
+            self.deadline += shared
         self.lane_mult = None
         if self.lanes:
             from array import array
+            X, Y = tg.xy()
             self.lane_mult = {}
             for l in self.layers:
                 m = np.ones(len(X))
@@ -1414,8 +1669,9 @@ class Router:
             for i in range(len(labs)):
                 for j in range(i + 1, len(labs)):
                     m = v & (labs[i] > 0) & (labs[j] > 0)
-                    if m.any():
-                        E.append(np.unique(np.stack([labs[i][m], labs[j][m]], 1), axis=0))
+                    if m.any():                   # the distinct label pairs, as one int64 key each (a fast unique)
+                        key = np.unique(labs[i][m] * (n + 1) + labs[j][m])
+                        E.append(np.stack([key // (n + 1), key % (n + 1)], 1))
             if E:
                 E = np.concatenate(E)
                 graph = coo_matrix((np.ones(len(E)), (E[:, 0], E[:, 1])), shape=(n + 1, n + 1))
@@ -2295,6 +2551,14 @@ def route_one(board, spec, defaults, args):
             pass
     if out['refusal'] is not None:
         out['refusal'] = full_refusal(out['refusal'])
+    note = board.via_size_problem(*out['via']) if out.get('via') and spec.get('vias', defaults.get('vias', True)) \
+        and len(spec.get('layers', defaults.get('layers', board.copper))) > 1 else None
+    if note:                                      # _route_one routed without vias: the route says why
+        note = f'vias not used: {note}; give a via size the board allows'
+        if out['refusal'] is not None:
+            out['refusal']['note'] = f"{out['refusal']['note']}; {note}" if out['refusal'].get('note') else note
+        elif out['status'] in ('ok', 'ok_with_problems'):
+            out['problems'] = list(out['problems']) + [f'note: {note}']
     out['schema_version'] = SCHEMA_VERSION
     out['seconds'] = round(time.perf_counter() - t0, 3)
     out['model'] = board.model
@@ -2309,6 +2573,9 @@ def _route_one(board, spec, defaults, args):
     via = spec.get('via', defaults.get('via', [vd0, vdr0]))
     layers = spec.get('layers', defaults.get('layers', board.copper))
     allow_vias = spec.get('vias', defaults.get('vias', True)) and len(layers) > 1
+    via_note = board.via_size_problem(via[0], via[1]) if allow_vias else None
+    if via_note:                                  # never place a via the board's rules forbid (route_one says so)
+        allow_vias = False
     rkw = dict(clearance=spec.get('clearance', defaults.get('clearance')),
                extra=spec.get('extra_clearance', defaults.get('extra_clearance', 0.0)),
                step=spec.get('step', defaults.get('step', 0.1)),
@@ -2445,7 +2712,7 @@ def _route_one(board, spec, defaults, args):
             runs = rt.simplify(leg)
             info['strict_vias'] = len(runs) - 1
             cands.append(('strict', runs))
-        relaxed_violations = []
+        relaxed_violations, relaxed_walls = [], []
         if leg is None or len(cands[0][1]) > 1:
             fail = (rt.last_block, getattr(rt, 'closest', (None, None)), rt.fail)
             try:
@@ -2458,6 +2725,13 @@ def _route_one(board, spec, defaults, args):
             if rleg is None:
                 info['relaxed_reason'] = ('time budget' if timed else 'node budget' if (rx.fail or {}).get('node_budget')
                                           else (rx.fail or {}).get('reason'))
+                if leg is None and not timed and (rx.fail or {}).get('reason') == 'walled_off':
+                    # The relaxed grid sees the true walls of a zero-slack escape (the strict grid's nodes may
+                    # miss its channel), so its walls, planned copper among them, go into the refusal too.
+                    sc, gc = rx.fail['start_comps'], rx.fail['goal_comps']
+                    size = lambda cs: sum(int(np.isin(c, list(cs)).sum()) for c in rx.components())
+                    relaxed_walls += [dict(bi, found='wall') for bi in
+                                      rx.wall_blockers(gc if size(gc) <= size(sc) else sc)]
             else:
                 ra = used_anchor(stops[0], rleg[0][:2])[2] if k == 0 else None
                 rb = used_anchor(stops[-1], rleg[-1][:2])[2] if k == len(stops) - 2 else None
@@ -2479,7 +2753,7 @@ def _route_one(board, spec, defaults, args):
             info['nodes'] = rt.nodes.used
             search.append(info)
             rt.leg_layers = leg_layers[k]
-            ref = rt.refusal(cur, nxt, rt.fail, extra_blockers=relaxed_violations)
+            ref = rt.refusal(cur, nxt, rt.fail, extra_blockers=relaxed_violations + relaxed_walls)
             ref['leg'] = {'index': k, 'from': [round(v, 4) for v in a], 'to': [round(v, 4) for v in b]}
             if leg_layers[k] is not None:
                 ref['allowed']['layers'] = list(leg_layers[k])

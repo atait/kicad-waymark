@@ -49,4 +49,6 @@ def capabilities(has_dru, kicad=None):
         'length_tuning': False,
         'shove': False,
         'time_budget_s': {'default': 10, 'max': 60, 'via_free': 2},
+        'via_minimums': "the board's minimum hole, via diameter and annular ring: a via under them is never placed",
+        'search_grid': 'board-wide 0.1 mm grids, shared by every connection of a call and updated as it plans',
     }

@@ -504,7 +504,8 @@ lowest, measured or projected by a check). null before the first measurement.
 below the board minimum), `tolerance_mm` (0.0001), `custom_rules` (`not modelled` when the project has a
 `.kicad_dru`), `shapes`, `zone_fills` (ignored while planning), `thermals` (refill DRC only), `mask_apertures`,
 `lanes`, `layer_limits`, `hygiene` (true), `arcs` (not produced), `diff_pairs`, `length_tuning`, `shove` (false),
-`time_budget_s` {`default`: 10, `max`: 60, `via_free`: 2}.
+`time_budget_s` {`default`: 10, `max`: 60, `via_free`: 2}, `via_minimums`, `search_grid` (board-wide grids shared
+by every connection of a call, §4.16).
 
 ### 3.9 Error
 
@@ -610,6 +611,11 @@ kept gives BLOCKED with `illegal_target`, never REACHED through some other point
 - An item's own clearance is its local override (pad, then footprint, then zone) or its netclass; between two
   items the larger applies; net-less copper uses Default; the board's `min_clearance` is a floor; round shapes
   are measured exactly; a gap may be 100 nm short of its rule (KiCad allows 500 nm).
+- An NPTH hole keeps copper off by the board's hole clearance, or by its own local clearance (pad or footprint)
+  when larger, as KiCad does; vias keep that clearance to NPTH holes too, besides hole-to-hole.
+- A via smaller than the board's minimums (Board Setup > Constraints: minimum through-hole, via diameter, via
+  annular ring) is never placed: the route goes without vias, and its result (a `note:` problem, or the
+  refusal's `note`) says which minimum the via size breaks; `check_copper` reports such a via as a `via` error.
 - Not modelled while planning: custom `.kicad_dru` rules, thermal spokes, zone fills, arcs. On a board with a
   `.kicad_dru`, checks carry the note "custom rules not modelled; the refill DRC judges".
 - **The refill DRC is the authority.** The engine's own verdicts are conservative: it can refuse what DRC allows.
@@ -658,6 +664,16 @@ replace them. `examples/.claude/settings.json` does both.
 - `closes_verified` false: KiCad couldn't be asked (busy, or too old); counts only.
 - `route_batch` also sets each committed route's `joined`. `check_copper` projects counts only (`drc.closes`).
 
+### 4.16 The search grid
+- octiroute searches a 0.1 mm grid per layer. The grids are board-wide and built once per call for each
+  profile (track width and the net's clearance; via size; the relaxed search's reduced clearance), then shared
+  by every connection of the call, its via-free try and its relaxed search, and updated as each route is planned.
+  Each grid counts, per node, the other items whose clearance zone (the pairwise clearance, half the width) covers
+  it; a connection subtracts its own net's items, so its own copper is free to it and the clearances stay exact.
+- The grid's origin is the board's corner, not the connection's start: endpoints join the grid by exact hops
+  (within 1.5 mm), and a zero-slack escape the grid's nodes miss is found by the relaxed search and made legal.
+- Building a grid the whole call shares isn't charged to one connection's `time_budget_s` (it is to the call's).
+
 ---
 
 ## 5. Settings
@@ -691,5 +707,7 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
   block is not repeated; `route_batch` returns `route_ids`.
 - New tool `query` (§2.10).
 - New tool `diagnose` (§2.11): bus_order, escape, netclass_fit, impact.
+- Engine (octiroute 2.1): board-wide search grids shared across a call (§4.16), about 6x (L1) to 19x (L2) faster (median)
+  per connection; via minimums and NPTH local clearances enforced (§4.9).
 - `route_batch` keeps the whole call (planning, DRC, commits) under `time_budget_s`, now 110 s by default, starts
   a connection only if its budget fits, and estimates what the `NOT_TRIED` rest need.
