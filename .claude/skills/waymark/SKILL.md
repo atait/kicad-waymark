@@ -34,6 +34,13 @@ Route in groups, most constrained first. Within that:
    wall in the far pins.
 4. Local links, decoupling, and the rest.
 
+**Multi-pin nets** (grounds, rails, a shared sense net) go as one net entry, not pad-to-pad pairs:
+`{net: "GNDA", layers: ["F.Cu", "B.Cu"]}` grows a Steiner-like tree from the net's copper, each leg teeing into
+the nearest point of the tree, mid-track included. Leave plane layers out of `layers`, or legs will run on them and
+cut the plane. `pads` limits it to part of the net (one cluster first). `topology`: `chain` (pads in your order),
+`star` (`hub`), `trunk` (route a steered `trunk` connection first, or name committed `route_ids`; every other pad
+tees into it). A dry run's legs depend on each other: commit them together.
+
 Leave escape room on purpose: landmarks that keep a pair under an IC body, or a bus to one side, carry intent the
 engine doesn't have.
 
@@ -82,7 +89,7 @@ Rip up the affected copper first, make the change, re-route, longest lines first
 ## Useful parameters
 
 - Endpoints: `REF.PAD@x,y` picks one copy of a duplicated pad number; `to: "copper"` ends on the nearest copper
-  of the net (a cheap tee for buses, and a way out of pad-pitch knots: route from the far end); `to: {x, y,
+  of the net (a single tee, and a way out of pad-pitch knots: route from the far end); `to: {x, y,
   layer}` ends on a point, e.g. a plane.
 - Per connection: `width`, `via: [diameter, drill]` (an array), `vias: false`, `layers`, `layers_after`,
   `landmarks` (with `layer`, the via goes exactly there), `lanes` (soft corridors), `time_budget_s`.
@@ -110,8 +117,8 @@ Rip up the affected copper first, make the change, re-route, longest lines first
 
 ## Known limits
 
-Through vias only, walkaround (no shove), no arcs, no diff pairs or length tuning, pad-to-pad (tree-like nets
-via `to: "copper"`), custom DRC rules not modelled, net-tie footprints treated as obstacles, zones not created
+Through vias only, walkaround (no shove), no arcs, no diff pairs or length tuning, trees grown greedily (nearest
+piece first: review the render), custom DRC rules not modelled, net-tie footprints treated as obstacles, zones not created
 (use Konnect). `hygiene_short` and `pad_entry` warnings are usually cosmetic; act on them only when the render
 shows a real stub.
 

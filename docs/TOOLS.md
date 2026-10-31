@@ -22,7 +22,7 @@ Layers use KiCad's names (`F.Cu`, `In1.Cu`, `B.Cu`).
 | `query` | read | Pads, tracks, vias, zones and parts near a point, in a rectangle, or of one part | No |
 | `diagnose` | read | Checks before any search: crossing buses, walled-in pads, net classes too wide for their gaps, what a plan would block | No |
 | `check_copper` | check | octiroute's exact checker plus a refill DRC on copper the agent designed | No (temp copy) |
-| `route_batch` | routing | Plans connections in order; commits each REACHED route as its own undo step | Yes: one undo step per route |
+| `route_batch` | routing | Plans connections (or whole nets) in order; commits each REACHED route as its own undo step | Yes: one undo step per route |
 | `commit_copper` | edit | Commits agent-designed copper that passes `check_copper` | Yes: one undo step |
 | `rip_up` | edit | Removes a route, the copper between two pads, listed items, or a region; vias included | Yes: one undo step |
 | `refill_zones` | edit | KiCad's own Fill All Zones | Yes: one undo step |
@@ -166,7 +166,7 @@ earlier ones as obstacles, and commits each REACHED route as its own undo step.
 
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
-| `connections` | [connection] | required, 1–100 | In order |
+| `connections` | [connection or net entry] | required, 1–100 | In order |
 | `defaults` | connection fields | {} | Applied to every connection that doesn't set its own (every field but `from`, `to`) |
 | `dry_run` | bool | false | Plan, check and DRC; commit nothing |
 | `stop_at_first` | `never` \| `blocked` | `never` | `blocked`: after the first connection that isn't REACHED or CHOICE, the rest are NOT_TRIED |
@@ -192,20 +192,36 @@ Connection fields:
 | `via_in_pad` | bool | false | |
 | `time_budget_s` | number | 10 | Per connection; at most 60 |
 
+Net entry (a whole net, §4.17): `{net, topology?, pads?, hub?, trunk?}` and no `from`/`to`; it becomes one
+connection (a *leg*) per piece of the net to join, each planned, checked and committed like any other.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `net` | string | required | |
+| `topology` | `steiner` \| `chain` \| `star` \| `trunk` | `steiner` | §4.17 |
+| `pads` | [REF.PAD] | every pad of the net | Join these only; for `chain`, the order (at least two) |
+| `hub` | REF.PAD \| {x, y, layer} | | `star`: where every pad goes |
+| `trunk` | {`route_ids`} \| connection | | `trunk`: committed routes of this session, or a connection (with its own `landmarks`, `lanes`) planned first |
+| `layers`, `lanes`, `width`, `via`, `vias`, `via_in_pad`, `time_budget_s` | | | For every leg (`time_budget_s` per leg) |
+
+`landmarks` belong to one connection: on a net entry they are an error (give them to the trunk).
+
 **Behaviour**
 0. Time. The call keeps time for its DRC (up to two, estimated from this board's earlier ones), commits and pane
    out of `time_budget_s`, and plans in the rest. A connection is started only if its own `time_budget_s` (plus
    the 2 s via-free try) fits what is left; the first always starts. From the first that doesn't fit, the rest
    are `NOT_TRIED`, the reason is in `notes`, and `not_tried_estimate` says what they need.
 1. Plan each connection in order with octiroute. Copper planned earlier in the call is an obstacle, and a
-   refusal names it as `planned` with its `route`.
+   refusal names it as `planned` with its `route`. A net entry's legs are planned one after another, each on the
+   copper the earlier ones left (§4.17).
 2. Run the exact checker on each plan. A plan the engine flags itself is BLOCKED `check_failed` and isn't
    reserved for later connections. A checker problem that names no item (an acute corner, a segment off 45°)
    becomes a blocker of kind `unknown`; one at a landmark sets `illegal_target`.
 3. Run one refill DRC on a temp copy holding every REACHED route. A connection whose copper is in a new DRC error
    becomes BLOCKED (reason `drc`), its copper dropped, and the DRC re-run once on the rest: at most two refill
    DRCs per call. A violation that names none of the planned items goes to the route whose copper is nearest it,
-   and its message says so.
+   and its message says so. A net's leg that tees into a route dropped in steps 2, 3 or 5 is dropped with it
+   (`NOT_TRIED`, `error` "not committed: it tees into <route>…"), and so on down the tree.
 4. Hold any connection with a material alternative as CHOICE (§4.4).
 5. If the live board changed while planning (the human edited), re-check every route still to commit against the
    fresh board; one that fails is BLOCKED `check_failed` (note "the board changed while planning").
@@ -214,7 +230,7 @@ Connection fields:
 7. Measure open problems once, at the end (§4.3).
 
 **Returns:** `connections` [route result (§3.3)] (with `detail: full`) or `lines` [string] (brief), one per
-input in order; counts `committed`, `undo_steps`, `choices`, `choices_past_cap`, `blocked`, `errors`,
+connection or leg, in order (a leg's line starts `<entry>.<leg>`); counts `committed`, `undo_steps`, `choices`, `choices_past_cap`, `blocked`, `errors`,
 `not_tried`; `drc` {`runs`, `seconds`}; `open_problems` {`before`, `after`, `after_source` (`measured`, or
 `projected` when both DRCs were used and the committed copper differs from the last DRC's)}; `seconds`;
 `dry_run`; `verified` {`ok`, `mismatches`} (null when nothing was committed); `notes`; `pour_islands`;
@@ -412,11 +428,13 @@ One per connection of `route_batch` (`detail: full`).
 
 | Key | Type | Meaning |
 |---|---|---|
-| `connection` | int | Index in the batch |
+| `connection` | int | Index in the batch (a net entry's, for its legs) |
+| `leg` | int \| null | A net entry's leg, in planning order; null for a plain connection |
 | `choice` | null \| `held` \| `default_authorised` \| `default_committed_at_cap` | How a material alternative was handled (§4.4) |
-| `name`, `net`, `from`, `to` | string | As given (`to` may be `"copper"`) |
+| `name`, `net`, `from`, `to` | string | As given (`to` may be `"copper"`); a leg's `from` is `tree` or `trunk` |
 | `from_pad`, `to_pad` | string \| null | Pads actually used |
 | `to_copper` | null \| {`kind`, `x`, `y`, `layer`, `uuid`, `route`} | The copper a `"copper"` target reached |
+| `tee` | null \| {`kind`, `x`, `y`, `layer`, `uuid`, `route`} | Where a net's leg joins the tree or trunk (`route`: a route of this call; `kind` `pad`: `from_pad` names it) |
 | `status` | `REACHED` \| `BLOCKED` \| `CHOICE` \| `ERROR` \| `NOT_TRIED` | Below |
 | `error` | string \| null | With `ERROR` / `NOT_TRIED` |
 | `width`, `via`, `layers`, `landmarks` | | As used |
@@ -430,7 +448,7 @@ One per connection of `route_batch` (`detail: full`).
 | `pour_islands` | [object] | Pours this route cuts apart |
 | `committed`, `route_id`, `undo_message`, `created` {`tracks`, `vias`} | | |
 | `check_id` | string \| null | For an uncommitted REACHED or CHOICE route |
-| `joined` | bool \| null | After a commit: does KiCad's connectivity join the route's two ends? null when not committed or KiCad can't say |
+| `joined` | bool \| null | After a commit: does KiCad's connectivity join the route's two ends (a leg: its pad and its `tee`)? null when not committed or KiCad can't say |
 | `search` | [object] | Per leg: strict and relaxed outcome |
 | `seconds` | number | |
 
@@ -440,7 +458,8 @@ Statuses:
 - **CHOICE** (`on_choice: "hold"` only): legal, but a materially different legal route exists (§4.4). Not
   committed; both routes are in the result.
 - **ERROR**: bad input for this connection (unknown pad, pads on different nets, a frozen net).
-- **NOT_TRIED**: `stop_at_first` or the call budget stopped before it.
+- **NOT_TRIED**: `stop_at_first` or the call budget stopped before it; or, for a net's leg, the trunk wasn't
+  REACHED, or the route it tees into was dropped (`error` says which). Route the net again.
 
 ### 3.4 Refusal
 
@@ -505,7 +524,7 @@ below the board minimum), `tolerance_mm` (0.0001), `custom_rules` (`not modelled
 `.kicad_dru`), `shapes`, `zone_fills` (ignored while planning), `thermals` (refill DRC only), `mask_apertures`,
 `lanes`, `layer_limits`, `hygiene` (true), `arcs` (not produced), `diff_pairs`, `length_tuning`, `shove` (false),
 `time_budget_s` {`default`: 10, `max`: 60, `via_free`: 2}, `via_minimums`, `search_grid` (board-wide grids shared
-by every connection of a call, §4.16).
+by every connection of a call, §4.16), `net_topologies` (`steiner`, `chain`, `star`, `trunk`, §4.17).
 
 ### 3.9 Error
 
@@ -674,6 +693,25 @@ replace them. `examples/.claude/settings.json` does both.
   (within 1.5 mm), and a zero-slack escape the grid's nodes miss is found by the relaxed search and made legal.
 - Building a grid the whole call shares isn't charged to one connection's `time_budget_s` (it is to the call's).
 
+### 4.17 Whole nets
+A net entry routes a multi-pin net in one call. The net's **pieces** are what is joined now: pads, tracks and
+vias that overlap on a layer, and pads a zone fill touches (as KiCad sees it). A zone with no fill on the board
+counts by its outline, and the reply's `notes` say so: `refill_zones` first for the true pieces. A net the refill
+DRC finds complete has nothing to route (a note). Each leg is an ordinary connection: its own budget, via-free try,
+CHOICE, check, DRC share and undo step.
+- **steiner** (default): grows from the piece with copper and the most pads (else the pad nearest the middle of
+  the net). Each leg starts from the whole tree, its pads, vias and points every 0.5 mm along its tracks (the 60
+  nearest the target), so it may tee in mid-track; it ends on the nearest piece not yet joined (a pad, or up to 12
+  points on a piece with copper). A leg held as CHOICE is reserved, but no later leg starts on its copper. A
+  piece that can't be reached is BLOCKED and the tree grows on without it.
+- **chain**: `pads[i]` → `pads[i+1]`, pad to pad, no branches; a pair already joined is skipped.
+- **star**: every pad (`pads`, else all, nearest the hub first) → `hub`, pad to hub.
+- **trunk**: the trunk first (a connection, named `<net> trunk`; if it isn't REACHED, the rest are `NOT_TRIED`:
+  for a CHOICE, commit the pick and route again with `trunk: {route_ids: [it]}`), then every other piece tees into
+  the trunk's tracks and vias only (branches don't join each other).
+Legs are never started on or ended at a fill (a refill may move it). Commit a dry run's legs together: one leg
+may tee into another's copper.
+
 ---
 
 ## 5. Settings
@@ -711,3 +749,5 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
   per connection; via minimums and NPTH local clearances enforced (§4.9).
 - `route_batch` keeps the whole call (planning, DRC, commits) under `time_budget_s`, now 110 s by default, starts
   a connection only if its budget fits, and estimates what the `NOT_TRIED` rest need.
+- `route_batch` takes whole nets: `{net, topology}` with `steiner`, `chain`, `star` or `trunk` (§4.17); route
+  results gain `leg` and `tee`. octiroute's several-targets endpoint (`A;B;…`) may mix pads and points.

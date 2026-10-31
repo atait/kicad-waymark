@@ -807,12 +807,16 @@ class Board:
             if it.net == net and it.kind in ('pad', 'track', 'via', 'zone') and it.clr != 'hole' \
                     and (it.dist(pt) <= 1e-6 if it.core is not None else it.geom.distance(pt) <= 1e-6):
                 out |= it.layers
-        if self._fills is None:
-            self._fills = [(n, lay, shapely.make_valid(Polygon(pts_list(kid(fp, 'pts'))))) for n, lay, fp in self._fill_nodes]
-        for n, lay, poly in self._fills:
+        for n, lay, poly in self.fills():
             if n == net and poly.distance(pt) <= 1e-6:
                 out.add(lay)
         return [l for l in self.copper if l in out]
+
+    def fills(self):
+        """The zone fills in the file, [(net, layer, polygon)], as KiCad last filled them."""
+        if self._fills is None:
+            self._fills = [(n, lay, shapely.make_valid(Polygon(pts_list(kid(fp, 'pts'))))) for n, lay, fp in self._fill_nodes]
+        return self._fills
 
     def target(self, spec, net=None):
         """An endpoint as a target: {'label', 'net', 'anchors': [(point, layers or None, pad Item or None)]}.
@@ -821,16 +825,19 @@ class Board:
           x,y[,layer]    a point; its layers are those of `net`'s copper under it, or the given layer
                          (or layers, as A|B: any of them). With no copper there and no layer it is an error
                          (layers None = resolve later).
-          P;P;...        several such points: the route may end on any of them (as on the copies of a pad;
-                         the server uses it for "the nearest copper already on this net")
+          P;P;...        several such points or pads: the route may start or end on any of them (as on the
+                         copies of a pad; the server uses it for "the nearest copper already on this net" and
+                         for the pieces of a net it joins). A trailing ';' keeps a lone pad name a list.
         Raises SystemExit on a bad endpoint."""
         if isinstance(spec, (list, tuple)):
             spec = ','.join(str(v) for v in spec)
         if ';' in spec:
             parts = [self.target(q, net) for q in spec.split(';') if q.strip()]
-            if not parts or not all(t.get('point') for t in parts):
-                raise SystemExit(f'octiroute: {spec!r}: several targets must all be points x,y[,layer]')
-            return {'label': spec, 'net': None, 'anchors': [a for t in parts for a in t['anchors']], 'point': True}
+            nets = {t['net'] for t in parts} - {None}
+            if not parts or len(nets) > 1:
+                raise SystemExit(f'octiroute: {spec!r}: several targets must be points x,y[,layer] or pads of one net')
+            return {'label': spec, 'net': nets.pop() if nets else None, 'anchors': [a for t in parts for a in t['anchors']],
+                    'point': all(t.get('point') for t in parts)}
         m = re.fullmatch(r'\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*(?:,\s*(\S+)\s*)?', spec)
         if m:
             p = (float(m.group(1)), float(m.group(2)))

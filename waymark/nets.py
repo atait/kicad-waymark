@@ -1,0 +1,338 @@
+"""Whole-net entries of route_batch (docs/TOOLS.md §4.17): the pieces a net is in now, and the legs that join them.
+
+A net entry {net, topology} becomes legs, each an ordinary connection planned on the call's model, so every leg
+sees the copper planned before it:
+- steiner (default): grow from the net's largest piece. Each leg starts from the whole tree (its pads, vias and
+  points along its tracks) and ends on the nearest piece not yet joined;
+- chain: pads[i] -> pads[i+1], pad to pad;
+- star: each pad -> the hub;
+- trunk: the trunk first (a connection, or route ids already committed); then each other piece from the trunk's
+  tracks and vias only.
+Pieces are found on the model's copper and zone fills: a fill joins the pads it touches, as in KiCad, but a leg
+never starts or ends on a fill (a refill may move it). A leg's `tee` is the tree copper it starts on; when that
+is copper planned earlier in the call, the leg depends on that route (route_batch drops it if that one is dropped).
+"""
+import math
+
+import numpy as np
+from scipy.spatial import cKDTree
+from shapely.strtree import STRtree
+
+TOPOLOGIES = ('steiner', 'chain', 'star', 'trunk')
+SPACING = 0.5        # mm between the start points taken along a tree's tracks
+SEEDS = 60           # at most this many start points per leg, those nearest the target
+TARGETS = 12         # at most this many end points on a piece that has copper
+LEG_FIELDS = ('layers', 'lanes', 'width', 'via', 'vias', 'via_in_pad', 'time_budget_s')
+
+
+def unfilled(board, net):
+    """The net's copper zones with no fill on the board: [(name, layer, outline)] (a zone not yet filled)."""
+    have = {lay for n, lay, _ in board.fills() if n == net}
+    return [(z['name'] or net, lay, z['outline']) for z in board.zones if z['net'] == net
+            for lay in z['layers'] if lay not in have]
+
+
+def pieces(board, net):
+    """The net's copper as it stands, in joined pieces: [{'pads', 'copper', 'fill', 'length'}]. Pads, tracks and
+    vias join where they overlap on a shared layer; a zone fill joins what it touches on its layer, and a zone with
+    no fill yet joins by its outline (what a refill would roughly give). A piece made only of fill is left out."""
+    items = [it for it in board.items if it.net == net and it.kind in ('pad', 'track', 'arc', 'via') and it.clr != 'hole']
+    fills = [(poly, {lay}) for n, lay, poly in board.fills() if n == net]
+    fills += [(outline, {lay}) for _, lay, outline in unfilled(board, net)]
+    geoms = [it.geom for it in items] + [p for p, _ in fills]
+    layers = [it.layers for it in items] + [l for _, l in fills]
+    parent = list(range(len(geoms)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    if geoms:
+        tree = STRtree(geoms)
+        for i, g in enumerate(geoms):
+            for j in tree.query(g, predicate='intersects'):
+                j = int(j)
+                if j > i and layers[i] & layers[j]:
+                    parent[find(i)] = find(j)
+    groups = {}
+    for i, it in enumerate(items):
+        groups.setdefault(find(i), []).append(it)
+    filled = {find(len(items) + k) for k in range(len(fills))}
+    out = []
+    for root, its in groups.items():
+        pads = [it for it in its if it.kind == 'pad']
+        copper = [it for it in its if it.kind != 'pad']
+        out.append({'pads': pads, 'copper': copper, 'fill': root in filled,
+                    'length': sum(it.core.length for it in copper if it.kind != 'via' and it.core is not None)})
+    return out
+
+
+def points(board, piece, keep=lambda it: True, pads=True):
+    """Where a leg may start or end on a piece: [(x, y, spec, item)]: pad anchors (as pad names), via centres and
+    points every SPACING mm along track centrelines (as x,y,LAYER). keep(item) filters the tracks and vias."""
+    out = []
+    if pads:
+        out += [(it.pos[0], it.pos[1], board.pad_name(it), it) for it in piece['pads']]
+    for it in piece['copper']:
+        if not keep(it) or it.core is None:
+            continue
+        if it.kind == 'via':
+            out.append((it.core.x, it.core.y, f'{it.core.x:.4f},{it.core.y:.4f},' + '|'.join(board.copper), it))
+            continue
+        line, lay = it.core, '|'.join(l for l in board.copper if l in it.layers)
+        n = max(1, int(line.length / SPACING))
+        for k in range(n + 1):
+            q = line.interpolate(k / n, normalized=True)
+            out.append((q.x, q.y, f'{q.x:.4f},{q.y:.4f},{lay}', it))
+    return out
+
+
+def nearest(src, dst, k):
+    """The k points of src nearest any point of dst, nearest first, within reach of the closest: [(d, point)]."""
+    if not src or not dst:
+        return []
+    d, _ = cKDTree(np.array([(p[0], p[1]) for p in dst])).query(np.array([(p[0], p[1]) for p in src]))
+    order = np.argsort(d, kind='stable')
+    reach = d[order[0]] + max(5.0, d[order[0]])
+    return [(float(d[i]), src[i]) for i in order[:k] if d[i] <= reach]
+
+
+def gap(a, b):
+    """The shortest distance between two point lists."""
+    if not a or not b:
+        return math.inf
+    d, _ = cKDTree(np.array([(p[0], p[1]) for p in b])).query(np.array([(p[0], p[1]) for p in a]))
+    return float(d.min())
+
+
+def tee_of(board, seeds, tracks, vias):
+    """The seed a planned leg starts on (the route end nearest a seed), as {kind, x, y, layer, uuid, route}."""
+    if tracks:
+        ends = [(tracks[0]['x1'], tracks[0]['y1']), (tracks[-1]['x2'], tracks[-1]['y2'])]
+    elif vias:
+        ends = [(vias[0]['x'], vias[0]['y'])]
+    else:
+        return None
+    from shapely.geometry import Point
+    best = min(((math.dist(e, (s[0], s[1])), s) for e in ends for s in seeds), key=lambda t: t[0], default=None)
+    if best is None or best[0] > 0.05:            # the route lands inside the seed's copper (a pad entry is tidied)
+        inside = [(math.dist(e, (s[0], s[1])), s) for e in ends for s in seeds if s[3].dist(Point(e)) <= 1e-4]
+        best = min(inside, key=lambda t: t[0], default=None)
+        if best is None:
+            return None
+    x, y, _, it = best[1]
+    layer = sorted(it.layers, key=board.copper.index)[0] if it.kind in ('track', 'arc') else None
+    return {'kind': 'track' if it.kind == 'arc' else it.kind, 'x': round(x, 4), 'y': round(y, 4), 'layer': layer,
+            'uuid': it.uuid, 'route': it.route}
+
+
+class NetEntry:
+    """One {net, topology} entry of a route_batch: next_leg() gives the next connection to plan (or None),
+    planned() takes its result. Raises ValueError for a bad entry (that entry's ERROR)."""
+
+    def __init__(self, board, entry, routes):
+        self.board, self.net = board, entry['net']
+        self.topo = entry.get('topology', 'steiner')
+        self.fields = {k: entry[k] for k in LEG_FIELDS if k in entry}
+        if entry.get('landmarks'):
+            raise ValueError('landmarks belong to one connection: give them to the trunk, or route that link alone')
+        self.k, self.done = 0, set()                  # legs given; piece keys tried (failed, or not tried)
+        self.target = None                            # the piece key of the last leg given
+        self.trunk_name, self.trunk_uuids, self.stop = None, None, None
+        self.root = None                              # the pad (name) the tree grows from
+        self.walled = set()                           # roots of trees found walled in: the tree can't grow
+        self.pads = list(entry.get('pads') or [])
+        known = {board.pad_name(it) for it in board.items if it.kind == 'pad' and it.net == self.net}
+        if not known:
+            raise ValueError(f'{self.net} has no pads')
+        for p in self.pads:
+            if p not in known:
+                hits = [n for n in known if n == p or n.startswith(p + '@')]
+                if not hits:
+                    raise ValueError(f'{p} is not a pad of {self.net}')
+        self.hub = entry.get('hub')
+        if self.topo == 'chain' and len(self.pads) < 2:
+            raise ValueError('chain needs pads, in order (at least two)')
+        if self.topo == 'star' and self.hub is None:
+            raise ValueError('star needs hub: a pad or a point {x, y, layer}')
+        if self.topo == 'trunk':
+            t = entry.get('trunk')
+            if not isinstance(t, dict) or not (t.get('route_ids') or ('from' in t and 'to' in t)):
+                raise ValueError('trunk needs trunk: {route_ids: [...]}, or a connection {from, to, landmarks?, ...}')
+            if t.get('route_ids'):
+                bad = [r for r in t['route_ids'] if r not in routes or self.net not in routes[r]['nets']]
+                if bad:
+                    raise ValueError(f'trunk route_ids not committed routes of {self.net} in this session: {", ".join(bad)}')
+                self.trunk_uuids = {m['uuid'] for r in t['route_ids'] for m in routes[r]['items']}
+                if not any(it.uuid in self.trunk_uuids for it in board.items):
+                    raise ValueError('the trunk routes are no longer on the board')
+            else:
+                self.trunk = dict(self.fields, **t, net=self.net)
+        self.chain = list(zip(self.pads, self.pads[1:])) if self.topo == 'chain' else None
+        self.order = None
+        if self.topo == 'star':
+            self._star()                              # a bad hub is this entry's ERROR now
+
+    # ---- pieces
+    def _key(self, piece):
+        return min((self.board.pad_name(p) for p in piece['pads']), default=None) or f"copper {id(piece['copper'][0])}"
+
+    def _wanted(self, piece):
+        return not self.pads or any(self._is(p, self.pads) for p in piece['pads'])
+
+    def _is(self, pad, names):
+        n = self.board.pad_name(pad)
+        return n in names or n.split('@')[0] in names
+
+    def _piece_of(self, ps, name):
+        return next((p for p in ps if any(self._is(q, [name]) for q in p['pads'])), None)
+
+    def _hub_piece(self, ps):
+        if isinstance(self.hub, str):
+            return self._piece_of(ps, self.hub)
+        from shapely.geometry import Point
+        at = Point(self.hub['x'], self.hub['y'])
+        return next((p for p in ps if any(it.geom.distance(at) <= 1e-6 for it in p['pads'] + p['copper'])), None)
+
+    def _label(self, piece, near):
+        """A piece by its pad nearest `near` (a point list), else 'copper at (x, y)'."""
+        pts = [(it.pos[0], it.pos[1], self.board.pad_name(it), it) for it in piece['pads']]
+        if pts:
+            return min(pts, key=lambda p: gap([p], near) if near else 0)[2]
+        it = piece['copper'][0]
+        return f'copper at ({it.geom.centroid.x:.2f}, {it.geom.centroid.y:.2f})'
+
+    def _tree(self, ps):
+        """steiner: the piece the tree is (the root's). The root is the piece with copper and the most pads, else
+        the pad nearest the middle of the net; when its tree is found walled in, the next such piece starts a tree
+        of its own (a forest: the agent joins the trees once the wall is dealt with)."""
+        if self.root is None:
+            cands = [p for p in ps if self._wanted(p) and self._key(p) not in self.done
+                     and not any(self._is(it, self.walled) for it in p['pads'])]
+            if not cands:
+                return None
+            with_cu = [p for p in cands if p['copper'] or p['fill']]
+            if with_cu:
+                best = max(with_cu, key=lambda p: (len(p['pads']), p['length']))
+            else:
+                allp = [it.pos for p in cands for it in p['pads']]
+                mid = (sum(x for x, _ in allp) / len(allp), sum(y for _, y in allp) / len(allp))
+                best = min(cands, key=lambda p: min(math.dist(it.pos, mid) for it in p['pads']))
+            self.root = min(self.board.pad_name(it) for it in best['pads'])
+        return self._piece_of(ps, self.root)
+
+    # ---- legs
+    def next_leg(self, held):
+        """The next connection to plan, or None when the entry is done. held: names of routes held as CHOICE
+        (their copper is reserved but no leg starts on it)."""
+        if self.stop:
+            return None
+        b, ps = self.board, pieces(self.board, self.net)
+        if self.topo == 'chain':
+            while self.k < len(self.chain):
+                a, z = self.chain[self.k]
+                self.k += 1
+                pa = self._piece_of(ps, a)
+                if pa is not None and pa is self._piece_of(ps, z):
+                    continue
+                return self._leg(a, z, f'{a} -> {z}')
+            return None
+        if self.topo == 'star':
+            hp = self._hub_piece(ps)
+            while self.k < len(self._star()):
+                n = self._star()[self.k]
+                self.k += 1
+                if hp is not None and hp is self._piece_of(ps, n):
+                    continue
+                return self._leg(n, self.hub, f'{n} -> {self._hub_label()}')
+            return None
+        if self.topo == 'trunk' and self.trunk_uuids is None and self.trunk_name is None:
+            self.trunk_name = f'{self.net} trunk'
+            return dict(self.trunk, _name=self.trunk_name, _trunk=True)
+        if self.topo == 'trunk':
+            mine = (lambda it: it.uuid in self.trunk_uuids) if self.trunk_uuids else (lambda it: it.route == self.trunk_name)
+            tree = next((p for p in ps if any(mine(it) for it in p['copper'])), None)
+            if tree is None:
+                return None
+            seeds = points(b, tree, keep=mine, pads=False)
+            via = 'trunk'
+        else:
+            tree = self._tree(ps)
+            if tree is None:
+                return None
+            seeds = points(b, tree, keep=lambda it: it.route not in held)
+            via = 'tree'
+        cands = [p for p in ps if p is not tree and self._wanted(p) and self._key(p) not in self.done]
+        if not cands or not seeds:
+            return None
+        pts = {id(p): points(b, p) for p in cands}
+        target = min(cands, key=lambda p: gap(pts[id(p)], seeds))
+        self.k += 1
+        self.done.add(self._key(target))
+        self.target = self._key(target)
+        near = nearest(seeds, pts[id(target)], SEEDS)
+        use = [s for _, s in near]
+        if len(target['pads']) == 1 and not target['copper']:
+            to = b.pad_name(target['pads'][0])
+        else:
+            to = ';'.join(s[2] for _, s in nearest(pts[id(target)], use, TARGETS)) + ';'
+        label = self._label(target, use)
+        return dict(self.fields, net=self.net, _name=f'{self.net} {via} -> {label}', _from_label=via, _to_label=label,
+                    _seeds=use,
+                    **{'from': ';'.join(s[2] for s in use) + ';', 'to': to})
+
+    def _hub_label(self):
+        return self.hub if isinstance(self.hub, str) else f"({self.hub['x']:g}, {self.hub['y']:g})"
+
+    def _star(self):
+        """star: the pads to join to the hub, in order: as given, else nearest the hub first (fixed once)."""
+        if self.order is None:
+            b = self.board
+            if isinstance(self.hub, dict):
+                at = (self.hub['x'], self.hub['y'])
+            else:
+                hp = next((it for it in b.items if it.kind == 'pad' and it.net == self.net and self._is(it, [self.hub])), None)
+                if hp is None:
+                    raise ValueError(f'hub {self.hub} is not a pad of {self.net}')
+                at = hp.pos
+            pads = [it for it in b.items if it.kind == 'pad' and it.net == self.net and not
+                    (isinstance(self.hub, str) and self._is(it, [self.hub]))]
+            self.order = self.pads or [b.pad_name(it) for it in sorted(pads, key=lambda it: math.dist(it.pos, at))]
+        return self.order
+
+    def _leg(self, a, z, name):
+        return dict(self.fields, net=self.net, _name=name, **{'from': a, 'to': z})
+
+    def planned(self, leg, r):
+        """Take a planned leg's result. A trunk that isn't REACHED stops the entry (the rest are NOT_TRIED). A steiner
+        leg refused because the tree's side is walled in (or illegal) means the tree can't grow: the next leg starts
+        a new tree, and the target, not at fault, is tried again from it."""
+        ref = r.get('refusal') or {}
+        if self.topo == 'steiner' and r['status'] == 'BLOCKED' and (ref.get('enclosed') == 'start'
+                                                                    or ref.get('reason') == 'start_illegal'):
+            self.walled.add(self.root)
+            self.root = None
+            self.done.discard(self.target)
+        if leg.get('_trunk') and r['status'] != 'REACHED':
+            self.stop = (f"the trunk is {r['status']}" + (': commit your pick, then route the net again with trunk: '
+                                                          '{route_ids: [it]}' if r['status'] == 'CHOICE' else ''))
+
+    def remaining(self):
+        """Names of the legs not yet given, for NOT_TRIED rows."""
+        b = self.board
+        ps = pieces(b, self.net)
+        if self.topo == 'chain':
+            return [f'{a} -> {z}' for a, z in self.chain[self.k:]]
+        if self.topo == 'star':
+            hp = self._hub_piece(ps)
+            return [f'{n} -> {self._hub_label()}' for n in self._star()[self.k:]
+                    if hp is None or hp is not self._piece_of(ps, n)]
+        via = 'trunk' if self.topo == 'trunk' else 'tree'
+        if self.topo == 'trunk' and self.trunk_uuids is None and self.trunk_name is None:
+            return [f'{self.net} trunk']
+        tree = self._tree(ps) if self.topo != 'trunk' else None
+        return [f'{self.net} {via} -> {self._label(p, [])}' for p in ps
+                if p is not tree and self._wanted(p) and self._key(p) not in self.done
+                and not (self.topo == 'trunk' and any(it.route == self.trunk_name or (self.trunk_uuids and it.uuid in self.trunk_uuids)
+                                                      for it in p['copper']))]

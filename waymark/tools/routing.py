@@ -14,6 +14,8 @@ Then:
 - open problems are measured once at the end (§4.3), from the call's own DRC when that DRC holds exactly
   the committed copper, else with the second DRC if one is left, else projected (and said so).
 dry_run plans and checks everything and commits nothing. Nothing here saves the board.
+A net entry {net, topology} becomes legs (../nets.py), planned one after another as connections of the call; a
+leg that tees into a route dropped later in the call is dropped with it.
 """
 import math
 import time
@@ -24,6 +26,7 @@ from ..copper import insert_copper, matches
 from ..drc import new_violations, problem as drc_problem
 from ..envelope import WaymarkError
 from ..live import materialize
+from ..nets import TOPOLOGIES, NetEntry, tee_of, unfilled
 from . import BOARD, Result, Tool, schema
 from .edit import BLOCKER_KEYS, REFUSAL_KEYS, _plural, _sig, digest, register_plan
 from .read import measure
@@ -42,7 +45,7 @@ LANE = {'type': 'object', 'properties': {'path': {'type': 'array', 'minItems': 2
     'half_width': {'type': 'number', 'exclusiveMinimum': 0}, 'strength': {'type': 'number', 'minimum': 0, 'maximum': 1}},
     'required': ['path'], 'additionalProperties': False}
 FIELDS = {
-    'net': {'type': 'string', 'description': 'Only when neither end is a pad.'},
+    'net': {'type': 'string', 'description': 'Only when neither end is a pad. Alone (no from/to): the whole net.'},
     'name': {'type': 'string', 'description': 'Default "FROM -> TO".'},
     'landmarks': {'type': 'array', 'items': LANDMARK, 'description': 'Pinned points in order. layer: leave on it (a via '
                   'there if needed); layers_after: allowed up to the next landmark.'},
@@ -56,8 +59,16 @@ FIELDS = {
     'via_in_pad': {'type': 'boolean'},
     'time_budget_s': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 60, 'description': 'Default 10.'},
 }
-CONNECTION = {'type': 'object', 'properties': {'from': ENDPOINT, 'to': TO_END, **FIELDS}, 'required': ['from', 'to'],
+NET_FIELDS = {                                         # a whole-net entry (§4.17): {net, topology, ...}, no from/to
+    'topology': {'type': 'string', 'enum': list(TOPOLOGIES), 'description': 'Net entry: steiner (default), chain, star, '
+                 'trunk.'},
+    'pads': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Net entry: these pads only; chain: in order.'},
+    'hub': {'type': ['string', 'object'], 'description': 'star: a pad, or {x, y, layer}.'},
+    'trunk': {'type': 'object', 'description': 'trunk: {route_ids} or a connection {from, to, landmarks...}.'},
+}
+CONNECTION = {'type': 'object', 'properties': {'from': ENDPOINT, 'to': TO_END, **FIELDS, **NET_FIELDS},
               'additionalProperties': False}
+PAIR = dict(CONNECTION, properties={'from': ENDPOINT, 'to': TO_END, **FIELDS}, required=['from', 'to'])
 DEFAULTS = {'type': 'object', 'additionalProperties': False,                      # the same fields, described once
             'properties': {k: {'type': 'array'} if k in ('landmarks', 'lanes') else         # items: checked merged
                            {kk: vv for kk, vv in v.items() if kk != 'description'} for k, v in FIELDS.items()}}
@@ -74,6 +85,8 @@ KINDS = {'pad', 'track', 'arc', 'via', 'zone', 'graphic', 'keepout', 'hole', 'bo
 FOUND = {'wall': 'wall', 'near the target': 'near_target', 'near the closest point or the target': 'near_closest',
          'relaxed corridor': 'relaxed_corridor', 'landmark': 'landmark'}
 LIMITS = {'blockers': 12, 'problems': 20, 'drc_new': 20}
+CALL_TIME = 'not started: the call budget'           # NOT_TRIED for time; DEPENDS: a leg whose tee route was dropped
+DEPENDS = 'not committed: it tees into '
 
 
 # ---------------------------------------------------------------------------- shapes: docs/TOOLS.md <- octiroute
@@ -336,22 +349,25 @@ def _net_of(c, idx):
 
 def _empty(i, c, net):
     """A route result (§3.3) with every key, no copper."""
-    return {'connection': i, 'choice': None, 'name': c['_name'], 'net': net, 'from': _end_label(c['from']),
-            'to': _end_label(c['to']), 'from_pad': None, 'to_pad': None, 'status': None, 'error': None,
+    return {'connection': i, 'leg': None, 'choice': None, 'name': c['_name'], 'net': net,
+            'from': c.get('_from_label') or _end_label(c['from']), 'to': c.get('_to_label') or _end_label(c['to']),
+            'from_pad': None,
+            'to_pad': None, 'status': None, 'error': None,
             'width': c.get('width'), 'via': c.get('via'), 'layers': c.get('layers') or [],
             'landmarks': c.get('landmarks', []), 'lanes': [], 'tracks': [], 'vias': [], 'segments': 0, 'via_count': 0,
             'length_mm': 0, 'cost': 0, 'problems': [], 'refusal': None, 'via_free': None, 'drc': None,
             'committed': False, 'route_id': None, 'undo_message': None, 'created': {'tracks': [], 'vias': []},
-            'pour_islands': [], 'check_id': None, 'to_copper': None, 'joined': None, 'search': [], 'seconds': 0.0}
+            'pour_islands': [], 'check_id': None, 'to_copper': None, 'tee': None, 'joined': None, 'search': [],
+            'seconds': 0.0}
 
 
-def _joined(ctx, r, idx):
-    """True when KiCad's connectivity joins a committed route's two ends (pads, or the copper it ended on),
-    False when it doesn't, None when KiCad can't say."""
+def _joined(ctx, r, idx, tee_uuid=None):
+    """True when KiCad's connectivity joins a committed route's two ends (pads, or the copper it ended on; for a
+    net's leg, the copper it tees into), False when it doesn't, None when KiCad can't say."""
     def uuid_of(spec):
         pads = idx.find_pads(spec) if isinstance(spec, str) else []
         return pads[0]['uuid'] if len(pads) == 1 else None
-    a = uuid_of(r['from_pad'])
+    a = tee_uuid or uuid_of(r['from_pad'])
     b = uuid_of(r['to_pad']) if r['to_pad'] else (r['to_copper'] or {}).get('uuid')
     if not a or not b:
         return None
@@ -424,48 +440,76 @@ def route_batch(ctx):
     m0 = measure(ctx, record=False)
     before = m0.now
     defaults = p.get('defaults', {})
-    conns = []
+    entries = []
     names = {}
     import jsonschema
     for i, c in enumerate(p['connections']):
+        whole = 'from' not in c and 'to' not in c
         c = {**defaults, **c}
-        err = next(jsonschema.Draft202012Validator(CONNECTION).iter_errors(c), None)
+        if whole:                                          # a whole-net entry (§4.17)
+            if 'net' not in c:
+                raise WaymarkError('BAD_INPUT', f'connections.{i}: give from and to, or net (a whole net)')
+            c.pop('from', None), c.pop('to', None)
+            schema_ = CONNECTION
+        else:
+            extra = sorted(k for k in NET_FIELDS if k in c)
+            if extra:
+                raise WaymarkError('BAD_INPUT', f'connections.{i}: {", ".join(extra)} only on a net entry (net, no from/to)')
+            schema_ = PAIR
+        err = next(jsonschema.Draft202012Validator(schema_).iter_errors(c), None)
         if err is not None:                                # a default's landmarks or lanes (the schema has them loose)
             where = '.'.join(str(x) for x in err.path)
             raise WaymarkError('BAD_INPUT', f'connections.{i} (with defaults) {where}: {err.message}')
+        if whole:
+            t, hub = c.get('trunk'), c.get('hub')
+            for what, val, sch in (('trunk', t, PAIR), ('hub', hub, POINT)):
+                if isinstance(val, dict) and (what == 'hub' or 'from' in val or 'to' in val):
+                    err = next(jsonschema.Draft202012Validator(sch).iter_errors(val), None)
+                    if err is not None:
+                        raise WaymarkError('BAD_INPUT', f"connections.{i}.{what} {'.'.join(map(str, err.path))}: {err.message}")
+            entries.append(dict(c, _name=c.get('name') or f"{c['net']} ({c.get('topology', 'steiner')})", _whole=True))
+            continue
         name = c.get('name') or f"{_end_label(c['from'])} -> {_end_label(c['to'])}"
         if name in names:
             name = f'{name} #{i}'
         names[name] = i
-        conns.append(dict(c, _name=name))
+        entries.append(dict(c, _name=name))
     board = octiroute.Board(ctx.materialized()['pcb'])     # this call's own model: planned routes are added to it
     rid_of = {}                                            # planned routes of this call get no route id until committed
-    results, plans, flagged = [], {}, {}
-    holds = 0
-    stopped = None
+    conns, results, plans, flagged = [], [], {}, {}        # conns[i]: the connection of results[i] (legs included)
+    held, deps = set(), {}                                 # CHOICE route names; row -> names of the routes it tees into
+    st = {'holds': 0, 'stopped': None, 'over': 1.0}        # holds so far; why the rest isn't started; worst overrun
+    notes, took = [], []
     # Time (§2.5 step 0): after planning come the DRC (up to two), the commits and the pane, so planning stops early
     # enough for them; a connection starts only if its own budget fits what is left (the first always starts).
     drc_s = (run.drc_seconds / run.drc_runs) if run.drc_runs else 5.0
-    reserve = min(2 * drc_s + 0.3 * len(conns) + 2.0, 0.3 * call_budget)
+    reserve = min(2 * drc_s + 0.3 * len(entries) + 2.0, 0.3 * call_budget)
     plan_by = call_budget - reserve
-    over, took = 1.0, []                               # how far a connection overran its budget; seconds each
-    for i, c in enumerate(conns):
+
+    def plan(c, entry, leg=None):
+        """Plan one connection (a pair, or a leg of a net entry) as results[len(results)]."""
+        i = len(results)
+        if c['_name'] in names and names[c['_name']] != i and leg is not None:
+            c = dict(c, _name=f"{c['_name']} #{i}")
+        names[c['_name']] = i
+        conns.append(c)
         net = _net_of(c, idx)
-        r = _empty(i, c, net)
+        r = _empty(entry, c, net)
+        r['leg'] = leg
         results.append(r)
         left = plan_by - (time.perf_counter() - t_call)
-        need = c.get('time_budget_s', 10.0) + VIA_FREE_S + over
-        if not stopped and (left <= 0 or (left < need and i > 0)):
-            stopped = (f'not started: the call budget ({call_budget:g} s, of which {reserve:.0f} s kept for the DRC and '
-                       f'commits) had {max(left, 0):.0f} s left for planning, and a connection needs up to its '
-                       'time_budget_s + via-free try')
-        if stopped:
+        need = c.get('time_budget_s', 10.0) + VIA_FREE_S + st['over']
+        if not st['stopped'] and (left <= 0 or (left < need and i > 0)):
+            st['stopped'] = (f'{CALL_TIME} ({call_budget:g} s, of which {reserve:.0f} s kept for the DRC '
+                             f'and commits) had {max(left, 0):.0f} s left for planning, and a connection needs up to its '
+                             'time_budget_s + via-free try')
+        if st['stopped']:
             r['status'] = 'NOT_TRIED'
-            r['error'] = stopped
-            continue
+            r['error'] = st['stopped']
+            return r
         if net is not None and net in ctx.frozen:
             r.update(status='ERROR', error=f'FROZEN: {net} is frozen (WAYMARK_FROZEN_NETS)')
-            continue
+            return r
         budget = min(c.get('time_budget_s', 10.0), max(left, 1.0))
         cands = None
         try:
@@ -481,20 +525,27 @@ def route_batch(ctx):
             spec = engine_budget(_spec(c, idx, idx.copper, budget), c.get('time_budget_s', 10.0), ctx.server.node_budget)
         except ValueError as e:
             r.update(status='ERROR', error=str(e))
-            continue
+            return r
         t_conn = time.perf_counter()
         res, _ = octiroute.route_one(board, spec, {}, None)
         took.append(time.perf_counter() - t_conn)
-        over = max(over, took[-1] - budget - VIA_FREE_S)
+        st['over'] = max(st['over'], took[-1] - budget - VIA_FREE_S)
         if cands is not None:
-            st = res['tracks'][0] if res['tracks'] else None
+            t0 = res['tracks'][0] if res['tracks'] else None
             res['to_pad'] = None
-            r['to_copper'] = reached_copper(cands, res['tracks'], res['vias'], (st['x1'], st['y1']) if st else
+            r['to_copper'] = reached_copper(cands, res['tracks'], res['vias'], (t0['x1'], t0['y1']) if t0 else
                                             (0.0, 0.0)) if res['status'] in ('ok', 'ok_with_problems') else None
             if res['status'] == 'unreachable':
                 r['to_copper'] = None
         r.update({k: res[k] for k in ('net', 'from_pad', 'to_pad', 'width', 'via', 'layers', 'tracks', 'vias', 'segments',
                                       'via_count', 'length_mm', 'cost', 'search', 'seconds')})
+        if c.get('_seeds') is not None:                    # a leg from a tree: where it tees in, not the list of starts
+            r['tee'] = tee_of(board, c['_seeds'], res['tracks'], res['vias'])
+            r['from_pad'] = r['from_pad'] if r['from_pad'] and ';' not in r['from_pad'] else None
+            if r['to_pad'] and ';' in r['to_pad']:
+                r['to_pad'] = None
+            if r['tee'] and r['tee']['route']:
+                deps[i] = {r['tee']['route']}
         r['lanes'] = _lanes(res['lanes'])
         r['via_free'] = _via_free(res['via_free'])
         if res['status'] == 'error':
@@ -509,15 +560,78 @@ def route_batch(ctx):
             if r['via_free'] and r['via_free']['status'] == 'found, not used':
                 if on_choice == 'use_default':
                     r['choice'] = 'default_authorised'
-                elif holds < max_holds:
-                    holds += 1
+                elif st['holds'] < max_holds:
+                    st['holds'] += 1
                     r.update(status='CHOICE', choice='held')
+                    held.add(r['name'])
                 else:
                     r['choice'] = 'default_committed_at_cap'
             board.add_route(r['net'], r['tracks'], r['vias'], name=r['name'])     # reserved for later connections
             plans[i] = {'net': r['net'], 'name': r['name'], 'tracks': r['tracks'], 'vias': r['vias']}
         if stop_at == 'blocked' and r['status'] not in ('REACHED', 'CHOICE'):
-            stopped = f'stop_at_first: connection {i} ({r["name"]}) was {r["status"]}'
+            st['stopped'] = f'stop_at_first: connection {entry} ({r["name"]}) was {r["status"]}'
+        return r
+
+    for e, c in enumerate(entries):
+        if not c.get('_whole'):
+            plan(c, e)
+            continue
+        try:
+            if c['net'] not in idx.nets:
+                raise ValueError(f"unknown net {c['net']!r}")
+            if c['net'] in ctx.frozen:
+                raise ValueError(f"FROZEN: {c['net']} is frozen (WAYMARK_FROZEN_NETS)")
+            if not any(o['net'] == c['net'] for o in m0.open):
+                notes.append(f"{c['_name']}: nothing to route (the refill DRC finds nothing open on {c['net']})")
+                continue
+            ne = NetEntry(board, c, run.routes)
+            zs = sorted({f'{z} ({lay})' for z, lay, _ in unfilled(board, c['net'])})
+            if zs:
+                notes.append(f"{c['_name']}: {', '.join(zs)} has no fill on the board, so its outline was taken as "
+                             'joining what it covers: refill_zones first for the true pieces')
+        except ValueError as err:
+            r = _empty(e, {**c, 'from': c['net'], 'to': c.get('topology', 'steiner')}, c['net'])
+            r.update(status='ERROR', error=str(err), name=c['_name'])
+            conns.append(c)
+            results.append(r)
+            continue
+        k = 0
+        while True:
+            if st['stopped'] or ne.stop:
+                why = st['stopped'] or f'not started: {ne.stop}'
+                for name in ne.remaining():
+                    r = _empty(e, {'from': name.split(' -> ')[0], 'to': name.split(' -> ')[-1], '_name': name}, c['net'])
+                    r.update(status='NOT_TRIED', error=why, leg=k)
+                    conns.append(dict(ne.fields, _name=name, net=c['net']))
+                    results.append(r)
+                    k += 1
+                break
+            leg = ne.next_leg(held)
+            if leg is None:
+                break
+            r = plan(leg, e, k)
+            ne.planned(leg, r)
+            k += 1
+        if k == 0:
+            notes.append(f"{c['_name']}: nothing to route (its pads are already joined)")
+
+    def drop_dependents():
+        """A net's leg tees into copper planned earlier in the call; if that route was dropped, the leg would hang
+        in the air: it isn't committed either (NOT_TRIED, error naming the route), and so on down the tree."""
+        gone = {r['name'] for r in results if r['status'] in ('BLOCKED', 'NOT_TRIED', 'ERROR')}
+        changed = True
+        while changed:
+            changed = False
+            for i in list(plans):
+                lost = deps.get(i, set()) & gone
+                if lost:
+                    r = results[i]
+                    why = next(iter(sorted(lost)))
+                    r.update(status='NOT_TRIED', choice=None, tracks=[], vias=[], segments=0, via_count=0,
+                             error=f'{DEPENDS}{why}, which was not committed: route the net again')
+                    del plans[i]
+                    gone.add(r['name'])
+                    changed = True
 
     # ---- the exact checker: plans the engine flagged, each alone; then every other plan, each an obstacle to the rest
     for i, fr in flagged.items():
@@ -536,6 +650,7 @@ def route_batch(ctx):
                 r.update(status='BLOCKED', choice=None, refusal=_refusal(_check_raw(cr, conns[i]), r['net'], None, idx,
                                                                          rid_of))
                 del plans[i]
+    drop_dependents()
 
     # ---- the refill DRC: once on every plan; drop the routes it objects to, then once more on the rest
     drc_runs, drc_secs, last = 0, 0.0, None
@@ -564,12 +679,12 @@ def route_batch(ctx):
                    or [{'kind': 'unknown', 'ref': pr['message'], 'layer': pr['layer']} for pr in errs]}
             r.update(status='BLOCKED', choice=None, refusal=_refusal(raw, r['net'], None, idx, rid_of))
             del plans[i]
+        drop_dependents()
         if attempt == 2:                                   # the rest was in a DRC whose errors were all theirs
             last = None
     drc_set = last['names'] if last else set()
 
     # ---- the human may have edited while we planned: check the plans again on the board as it is now (§2.5 step 5)
-    notes = []
     commit_ids = [i for i in plans if results[i]['status'] == 'REACHED']
     if commit_ids and not dry:
         now_text = ctx.live.get_string()
@@ -585,6 +700,8 @@ def route_batch(ctx):
                         _check_raw(cr, conns[i]), r['net'], None, idx, rid_of, note='the board changed while planning'))
                     commit_ids.remove(i)
                     del plans[i]
+            drop_dependents()
+            commit_ids = [i for i in commit_ids if i in plans]
 
     # ---- commit each REACHED route as its own undo step
     busy, committed = None, []
@@ -656,7 +773,10 @@ def route_batch(ctx):
         if after_open is not None:
             closes, closed, named_ok = closes_of(m0.open, after_open, nets_done, ctx.live_connected)
         for i in committed:                                # did KiCad join the two ends of each route?
-            results[i]['joined'] = _joined(ctx, results[i], idx2)
+            tee = results[i]['tee']
+            if tee and tee['route'] in rid_of:             # it tees into a route of this call: that route's first item
+                tee = dict(tee, uuid=next((m['uuid'] for m in run.routes[rid_of[tee['route']]]['items']), None))
+            results[i]['joined'] = _joined(ctx, results[i], idx2, tee and tee['uuid'])
 
     # ---- the pane: the batch's copper over the live board
     pane, png = _pane(ctx, results)
@@ -681,9 +801,9 @@ def route_batch(ctx):
                                                                     'vias': vf['route']['vias'] or []}], 'route_batch')
     islands = [i for r in results if r['committed'] or (dry and r['status'] == 'REACHED') for i in r['pour_islands']]
     counts = {s: sum(1 for r in results if r['status'] == s) for s in ('REACHED', 'CHOICE', 'BLOCKED', 'ERROR', 'NOT_TRIED')}
-    rest = [conns[r['connection']] for r in results if r['status'] == 'NOT_TRIED' and not r['error'].startswith('stop_at')]
+    rest = [conns[j] for j, r in enumerate(results) if r['status'] == 'NOT_TRIED' and r['error'].startswith(CALL_TIME)]
     if rest:
-        notes.append(next(r['error'] for r in results if r['status'] == 'NOT_TRIED' and not r['error'].startswith('stop_at')))
+        notes.append(next(r['error'] for r in results if r['status'] == 'NOT_TRIED' and r['error'].startswith(CALL_TIME)))
     estimate = None
     if rest:
         typical = sorted(took)[len(took) // 2] if took else 10.0
@@ -767,7 +887,8 @@ def _summary(results, f, dry, busy):
 
 def _line(r, dry):
     """One connection of a route_batch as one line (detail brief)."""
-    head = f"{r['connection']} {r['name']}" + (f" ({r['net']})" if r['net'] else '')
+    head = f"{r['connection']}{'' if r['leg'] is None else '.' + str(r['leg'])} {r['name']}" + (
+        f" ({r['net']})" if r['net'] and r['leg'] is None else '')
     st = r['status']
 
     def shape(tracks, vias, length):
@@ -779,6 +900,8 @@ def _line(r, dry):
         out += shape(r['tracks'], r['vias'], r['length_mm'])
         if r['to_copper']:
             out += f"; ends on {copper_text(r['to_copper'])}"
+        if r['tee']:
+            out += f"; tees into {copper_text(r['tee']) if r['tee']['kind'] != 'pad' else r['from_pad']}"
         if r['joined'] is False:
             out += '; NOT joined in KiCad (its ends are not connected after the commit: see board_status)'
         if r['choice'] in ('default_authorised', 'default_committed_at_cap'):
@@ -796,7 +919,8 @@ def _line(r, dry):
         ref = r['refusal']
         out = f"{head}: BLOCKED {ref['reason']}/{ref['cause']}: {ref['cause_text']}"
     elif st == 'NOT_TRIED':
-        out = f"{head}: NOT_TRIED" + (' (stop_at_first)' if r['error'].startswith('stop_at') else ' (call time: see notes)')
+        out = f"{head}: NOT_TRIED " + ('(stop_at_first)' if r['error'].startswith('stop_at') else '(call time: see notes)'
+                                       if r['error'].startswith(CALL_TIME) else r['error'])
     else:
         out = f"{head}: {st}: {r['error']}"
     warn = [w['kind'] for w in r.get('warnings') or []] + [d['kind'] for d in (r['drc'] or {}).get('new') or []
@@ -838,7 +962,8 @@ TOOLS = [
     Tool('route_batch',
          'Routes connections in order, each around the earlier ones; each REACHED route is checked (exact + '
          'refill DRC) and committed as its own undo step. A via-free detour alternative is held as CHOICE, not '
-         'committed: commit_copper(check_id) your pick. dry_run commits nothing.',
+         'committed: commit_copper(check_id) your pick. dry_run commits nothing. {net, topology} routes a whole '
+         'net, a leg per piece.',
          schema({'board': BOARD,
                  'connections': {'type': 'array', 'items': CONNECTION, 'minItems': 1, 'maxItems': 100},
                  'defaults': {**DEFAULTS, 'description': 'Fields for every connection that doesn\'t set its own.'},

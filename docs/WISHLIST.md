@@ -40,3 +40,20 @@ For a multi-pin net, suggest a topology before routing: a chain where the pads l
 (a regulator's output, a connector pin), a trunk with tees where the pads lie along a corridor, and a Steiner
 tree otherwise, with each option's estimated length and the corridors it uses. `route_batch` with `topology`
 then builds the pick.
+
+## Whole nets: what the first version leaves out
+
+Found while building and trying net entries (TOOLS.md §4.17) on helmut's GNDA:
+- **Drops into a plane.** A leg can't end on a zone fill, so a net with a pour (helmut's In1 GNDA island) can't
+  join a cluster to it by a via; the leg wanders over F.Cu/B.Cu to the nearest track instead (111 mm and 8 vias
+  for the interlock cluster with all GNDA copper stripped). A leg type "a via into this net's pour, as near as
+  legal" would replace those.
+- **Narrow at the pad.** A Power-class leg to a 0.5 mm-pitch pin is `target_illegal` until the agent gives the
+  whole entry a narrower `width`. A neck-down (class width on the open board, a narrower stub within a few mm of
+  a fine-pitch pad) would let one entry cover such a net.
+- **Order beyond nearest-first.** Prim's order joins the nearest piece next. In a dense cluster at a width that
+  doesn't fit, every leg there spends its full budget before the easy far pieces get a turn. Cheap pre-checks (the
+  `escape` and `netclass_fit` findings) could put pieces that can't be reached at this width last, or skip them
+  with the finding as the reason.
+- **A tree held across CHOICE.** A CHOICE leg is reserved but no leg starts on its copper. Legs that would hang off
+  it end on its pad instead, and the CHOICE's via-free side may make them longer than they need to be.
