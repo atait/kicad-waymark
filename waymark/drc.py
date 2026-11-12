@@ -144,10 +144,32 @@ def map_item(it, index):
         return {'kind': d['kind'] if d['kind'] != 'arc' else 'arc', 'ref': index.ref_of(d), 'net': d.get('net'),
                 'layer': lay, 'uuid': d.get('uuid')}
     n = _NET.search(desc)
-    word = desc.split(' ', 1)[0].lower() if desc else 'unknown'
-    kind = {'pad': 'pad', 'track': 'track', 'via': 'via', 'zone': 'zone', 'arc': 'arc'}.get(word, 'unknown')
+    w = re.search(r'\b(pad|track|via|zone|arc)\b', desc.split('[', 1)[0].lower())    # "PTH pad 6 [GND] of J2"
+    kind = w.group(1) if w else 'unknown'
     return {'kind': kind, 'ref': desc, 'net': unescape(n.group(1)) if n else None, 'layer': layer,
             'uuid': it.get('uuid')}
+
+
+_SPOKES = re.compile(r'min spoke count (\d+); actual (\d+)')
+_ISLAND_SPOKES = re.compile(r'(\d+) spokes connected to isolated island')
+
+
+def thermal_hint(v, mapped):
+    """For a starved_thermal: the pad, the zone, the spoke count, and where the fix is (docs/TOOLS.md §4.11)."""
+    desc = v.get('description', '')
+    pad = next((i['ref'] for i in mapped if i['kind'] == 'pad'), 'the pad')
+    zone = next((i['ref'] for i in mapped if i['kind'] == 'zone'), 'its zone')
+    m, isl = _SPOKES.search(desc), _ISLAND_SPOKES.search(desc)
+    if m:
+        count = f'{pad} keeps {m.group(2)} of the {m.group(1)} thermal spokes it needs to the {zone}'
+    elif isl:
+        count = f"{pad}'s {isl.group(1)} thermal spokes reach only a cut-off island of the {zone}"
+    else:
+        count = f'{pad} has too few thermal spokes to the {zone}'
+    return (f"{count}. Keep other nets' copper out of the pad's relief gap; for a pad of the route's own net, a short "
+            'track from the pad into the fill counts as a spoke. If it still starves, no route fixes it: the fix is the '
+            "zone's pad connection (solid, or reliefs for through-hole pads only) or the board's minimum spoke count, "
+            'both the human\'s in KiCad')
 
 
 def problem(v, index, new):
@@ -155,13 +177,15 @@ def problem(v, index, new):
     first = items[0] if items else None
     m = _CLEARANCE.search(v.get('description', ''))
     mapped = [map_item(i, index) for i in items]
+    if v.get('type') == 'starved_thermal':
+        first = next((i for i, mi in zip(items, mapped) if mi['kind'] == 'pad' and 'pos' in i), first)   # not the zone's anchor
     return {'kind': v.get('type'), 'severity': v.get('severity'), 'source': 'drc', 'new': bool(new),
             'message': v.get('description', ''),
             'layer': next((i['layer'] for i in mapped if i['layer'] and i['layer'] != 'all'), None),
             'at': {'x': first['pos']['x'], 'y': first['pos']['y']} if first and 'pos' in first else None,
             'items': mapped, 'rule': m.group(1) if m else None,
             'distance': float(m.group(3)) if m else None, 'clearance': float(m.group(2)) if m else None,
-            'route': None}
+            'route': None, 'hint': thermal_hint(v, mapped) if v.get('type') == 'starved_thermal' else None}
 
 
 def all_problems(drc, index, new_list):

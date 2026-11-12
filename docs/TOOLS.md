@@ -394,7 +394,7 @@ Every key listed is always present: null, [], false or 0 when it has no value.
 | `summary` | string | One line |
 | `board` | string | The open board's path |
 | `board_changed` | bool | §4.7 |
-| `changes` | null \| {`by_net` {net: {`tracks` [+added, −removed], `vias` [+, −]}}, `footprints_moved` [ref], `rules` (null \| {`nets` [nets whose live class differs from the saved file], `live`}), `more_nets` (only when more than 20 nets changed: `by_net` then holds the 20 that changed most)} | When `board_changed`; `rules` when the net classes or design rules changed (§4.14) |
+| `changes` | null \| {`by_net` {net: {`tracks` [+added, −removed], `vias` [+, −]}}, `footprints_moved` [ref], `detached` [{`pad`, `net`, `at` [x, y], `items` [uuid]}] (§4.7; at most 20 pads), `rules` (null \| {`nets` [nets whose live class differs from the saved file], `live`}), `more_nets` (only when more than 20 nets changed: `by_net` then holds the 20 that changed most)} | When `board_changed`; `rules` when the net classes or design rules changed (§4.14) |
 | `progress` | {`open_problems`, `start`, `best`} | §3.7 |
 | `truncated` | bool | A list in this reply was capped |
 | *tool fields* | | §2 |
@@ -506,7 +506,8 @@ Statuses:
 | `severity` | `error` \| `warning` \| `note` | Checker: `error`, except `same_net_overlap` and `hygiene_*` (`warning`) and `via_in_pad` (`note`) |
 | `source` | `checker` \| `drc` | |
 | `new` | bool | Not in the DRC baseline (§4.3); checker problems are always new |
-| `message`, `layer`, `at`, `rule`, `distance`, `clearance`, `route` | | |
+| `message`, `layer`, `at`, `rule`, `distance`, `clearance`, `route` | | `at` of a `starved_thermal` is its pad |
+| `hint` | string \| null | `starved_thermal` only: the pad, the zone, its spokes against the minimum, and where the fix is (§4.11). A `drc` refusal's `cause_text` carries it |
 | `items` | [{`kind`, `ref`, `net`, `layer`, `uuid`}] | What is involved |
 
 ### 3.7 Progress block
@@ -620,6 +621,9 @@ by every connection of a call, §4.16), `net_topologies` (`steiner`, `chain`, `s
 - Every call reads the live string, which includes the human's unsaved edits.
 - A changed fingerprint the server didn't cause sets `board_changed` and `changes`.
 - Plans are checked again before they are committed (`route_batch` step 5, `commit_copper`).
+- A part moved or removed with copper on its pads: `changes.detached` lists, per pad where it was, the tracks and
+  vias of its net that ended there and now end on no pad of the net, and the summary says so. A report, not a
+  refusal: rip them up (`rip_up(items)`) or route them again.
 - The agent calls `board_status` before planning further after a change.
 
 ### 4.8 Endpoints, landmarks, lanes and layer limits
@@ -649,6 +653,11 @@ Every check and commit includes a refill DRC, which catches `starved_thermal` an
 adds a new DRC **error** is not committed (BLOCKED `drc` in a batch, REFUSED from `commit_copper`). New
 **warnings** are reported and not counted in open problems. Copper that cuts a pour apart is reported in
 `pour_islands`.
+
+A `starved_thermal` problem carries a `hint`. KiCad counts the spokes of a pad whose zone connection is thermal
+relief, and a track from the pad into the fill counts as one; a pad the zone doesn't reach on that layer, or one
+connected solidly, is never starved. So when no route keeps the pad's spokes, the fix is the zone's pad connection
+or the board's minimum spoke count, which are the human's: the hint says that, and the agent reports it.
 
 ### 4.12 Geometry hygiene
 Copper the engine makes has no collinear consecutive segments, no segment shorter than the track width (unless
@@ -751,3 +760,8 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
   a connection only if its budget fits, and estimates what the `NOT_TRIED` rest need.
 - `route_batch` takes whole nets: `{net, topology}` with `steiner`, `chain`, `star` or `trunk` (§4.17); route
   results gain `leg` and `tee`. octiroute's several-targets endpoint (`A;B;…`) may mix pads and points.
+
+**1.1, later** (from the larry-coupon routing feedback; additions only)
+- A `starved_thermal` problem has a `hint` (the pad, the zone, spokes against the minimum, where the fix is) and
+  points `at` its pad; a `drc` refusal's `cause_text` carries it (§3.6, §4.11).
+- `changes.detached`: the copper a moved or removed part left behind (§4.7).

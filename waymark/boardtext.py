@@ -166,7 +166,7 @@ class BoardText:
         return out
 
     def diff(self, old):
-        """Changes from `old` to self: {by_net {net: {tracks [+, -], vias [+, -]}}, footprints_moved [ref]}.
+        """Changes from `old` to self: {by_net {net: {tracks [+, -], vias [+, -]}}, footprints_moved [ref], detached}.
         A track or via edited in place counts as one removed and one added."""
         a, b = old._copper_sigs(), self._copper_sigs()
         by_net = {}
@@ -185,4 +185,32 @@ class BoardText:
                        if u in old.footprints and old.footprints[u]['at'] != f['at'])
         added = sorted(f['ref'] for u, f in self.footprints.items() if u not in old.footprints)
         removed = sorted(f['ref'] for u, f in old.footprints.items() if u not in self.footprints)
-        return {'by_net': by_net, 'footprints_moved': moved + added + removed}
+        return {'by_net': by_net, 'footprints_moved': moved + added + removed,
+                'detached': self._detached(old, set(moved + removed))}
+
+    @staticmethod
+    def _on_pad(p, x, y, layers):
+        dx, dy = octiroute.kicad_rot(x - p['x'], y - p['y'], -p['angle'])
+        return bool(set(layers) & set(p['layers'])) and abs(dx) <= p['size'][0] / 2 + 1e-6 and abs(dy) <= p['size'][1] / 2 + 1e-6
+
+    def _detached(self, old, refs):
+        """Copper the moved or removed parts `refs` left behind: [{pad, net, at [x, y], items [uuid]}], one per pad
+        of `old` whose tracks and vias (same net, an end on the pad where it was) no longer end on a pad of the net."""
+        out = []
+        if not refs:
+            return out
+        now = {}
+        for p in self.pads:
+            now.setdefault(p['net'], []).append(p)
+        ends = [(t, t['layer'], [(t['x1'], t['y1']), (t['x2'], t['y2'])]) for t in self.tracks.values()] + \
+               [(v, None, [(v['x'], v['y'])]) for v in self.vias.values()]
+        for p in old.pads:
+            if p['footprint'] not in refs or not p['net']:
+                continue
+            items = [d['uuid'] for d, layer, pts in ends if d['net'] == p['net'] and any(
+                self._on_pad(p, x, y, [layer] if layer else d['layers'])
+                and not any(self._on_pad(q, x, y, [layer] if layer else d['layers']) for q in now.get(p['net'], []))
+                for x, y in pts)]
+            if items:
+                out.append({'pad': old.pad_name(p), 'net': p['net'], 'at': [p['x'], p['y']], 'items': items})
+        return out

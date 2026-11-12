@@ -245,8 +245,9 @@ def copper_refusal(check, routes, idx):
                 '(KiCad: solder_mask_bridge): keep the copper outside the aperture outline')
     elif reason == 'drc':
         cause = 'drc'
-        text = (f'the refill DRC finds {", ".join(sorted({p["kind"] for p in dnew}))} with this copper: read '
-                'check.drc.new and move the copper')
+        hint = next((p['hint'] for p in dnew if p.get('hint')), None)
+        text = (f'the refill DRC finds {", ".join(sorted({p["kind"] for p in dnew}))} with this copper: '
+                + (hint or 'read check.drc.new and move the copper'))
     else:
         cause = 'space'
         first = probs[0]

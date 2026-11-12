@@ -451,7 +451,7 @@ def test_live_string_fixture_indexes_like_the_saved_file():
     assert set(live.by_uuid) == set(saved.by_uuid)
     assert [(p['ref'], p['x'], p['y'], p['net']) for p in live.pads] == \
         [(p['ref'], p['x'], p['y'], p['net']) for p in saved.pads]
-    assert live.diff(saved) == {'by_net': {}, 'footprints_moved': []}
+    assert live.diff(saved) == {'by_net': {}, 'footprints_moved': [], 'detached': []}
 
 
 # ---------------------------------------------------------------------------- the human's selection
@@ -566,3 +566,42 @@ def test_board_status_drc_is_a_difference_against_the_session_start(server, drc_
     assert lines[2] == 'unchanged since the session start: 1 (silk_overlap 1 warning)'
     assert '1 new routing DRC errors' in env['summary'] and '12 other new DRC items' in env['summary']
     assert env['open_problems']['new_drc_errors'] == 1
+
+
+# ---------------------------------------------------------------------------- moved parts and starved thermals
+def test_moved_part_reports_detached_copper(server):
+    """A part moved with copper on its pads (through Konnect, or by hand): the reply lists what it left behind."""
+    call(server, 'board_status')
+    old = BoardText(server.live.text)
+    ends = {}
+    for t in old.tracks.values():
+        for x, y in ((t['x1'], t['y1']), (t['x2'], t['y2'])):
+            for p in old.pads:
+                if p['net'] == t['net'] and t['layer'] in p['layers'] and BoardText._on_pad(p, x, y, [t['layer']]):
+                    ends.setdefault(p['footprint'], set()).add(t['uuid'])
+    ref, uuids = max(ends.items(), key=lambda kv: len(kv[1]))
+    text = server.live.text
+    i = text.index(f'(property "Reference" "{ref}"')
+    start = text.rindex('(footprint ', 0, i)
+    m = re.compile(r'\(at ([-\d.]+) ([-\d.]+)').search(text, start)
+    server.live.text = text[:m.start(1)] + str(float(m.group(1)) + 40) + text[m.end(1):]
+    env, _ = call(server, 'render', image=False)
+    ch = env['changes']
+    assert ch['footprints_moved'] == [ref]
+    assert {u for d in ch['detached'] for u in d['items']} == uuids
+    assert all(d['pad'].startswith(ref + '.') for d in ch['detached'])
+    assert 'no longer reach' in env['summary']
+    env, _ = call(server, 'render', image=False)
+    assert env['changes'] is None
+
+
+def test_starved_thermal_problem_has_a_hint():
+    from waymark.drc import problem
+    v = {'type': 'starved_thermal', 'severity': 'error',
+         'description': 'Thermal relief connection to zone incomplete (layer B.Cu; zone min spoke count 2; actual 1)',
+         'items': [{'description': 'Zone [GND] on F.Cu and B.Cu, priority 0', 'pos': {'x': -8.89, 'y': -37.39}, 'uuid': 'z'},
+                   {'description': 'PTH pad 6 [GND] of J2', 'pos': {'x': 13.45, 'y': -25.77}, 'uuid': 'p'}]}
+    p = problem(v, None, True)
+    assert p['at'] == {'x': 13.45, 'y': -25.77}                 # the pad, not the zone's anchor
+    assert 'keeps 1 of the 2 thermal spokes' in p['hint'] and "zone's pad connection" in p['hint']
+    assert problem(dict(v, type='clearance'), None, True)['hint'] is None

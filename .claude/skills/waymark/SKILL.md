@@ -13,9 +13,16 @@ The engine routes one connection at a time, shortest first. It never moves parts
 
 ## Before routing
 
-- **Start routing in a fresh session** if this one already carries schematic or placement history. Write a short
-  hand-off (board, rules, open groups, decisions so far) and start from that. Every turn re-reads the context.
-- **Keep a routing journal** next to the board: groups done, decisions, CHOICEs taken, open problems.
+- **Preconditions:** a closed Edge.Cuts outline (the engine refuses without one) and the zones in place.
+- **Placement first.** The first `board_status` shows what is wrong before any copper: its "unchanged since the
+  session start" line counts `courtyards_overlap` and `starved_thermal`. Fix overlaps with Konnect and take
+  starved thermals to the human (below) before routing round them.
+- **Unattended?** Ask at the start how to handle CHOICEs: ask each time (the default), or take the engine's
+  default route (`on_choice: "use_default"`). Report every CHOICE taken that way at the end.
+- **On a large board** (more than about 60 open connections), or when this session already carries long schematic
+  or placement history: start routing in a fresh session from a short hand-off (board, rules, open groups,
+  decisions so far), and keep a routing journal next to the board (groups done, decisions, CHOICEs taken, open
+  problems). Every turn re-reads the context. A small board needs neither.
 - **Run `diagnose` on the open connections first** (seconds, read-only). It predicts what used to take failed
   dry runs to find:
   - `bus_order`: reversed or crossing buses, and pins that look interchangeable (needs confirmation);
@@ -46,7 +53,7 @@ engine doesn't have.
 
 ## The loop: plan, check, commit
 
-1. **Look.** `board_status(nets=…)` and `render(region=…, nets=…, image=true)` cropped to the area you care
+1. **Look.** `board_status(nets=…)` (`detail: "full"` only with `nets`: it is huge on a whole board) and `render(region=…, nets=…, image=true)` cropped to the area you care
    about. `board_status` gives rules and capabilities only with `sections`; render returns the picture only with
    `image: true` (the human's viewer pane always gets it).
 2. **Plan without writing.** `route_batch(dry_run=true)` on 3–6 long connections, or more short ones. Set
@@ -83,8 +90,18 @@ problem is not the route. `diagnose` (scoped to the `parts` or `nets` involved) 
   MCU GPIOs with free pin maps. Propose the swap to the human with the expected gain; it may be a firmware change.
   Schematic label swaps go through Konnect; when the nets already carry copper, the human applies them with F8.
 - **Net classes:** a width or via size too big for the gap it must pass.
+- **Zone pad connections:** a `starved_thermal` refusal means the refill left a pad of a pour with too few thermal
+  spokes (KiCad wants 2 unless the board says otherwise). Your copper took one, or the pad never had them
+  (fine-pitch pins). Keep the route out of the pad's relief gap. For a pad of the route's own net, a short track
+  from the pad into the fill counts as a spoke. If neither works, the fix is the zone's pad connection (solid, or
+  reliefs for through-hole pads only) or the minimum spoke count. Both are the human's, in KiCad: report the pad
+  and the zone, and don't stack zones over it.
 
-Rip up the affected copper first, make the change, re-route, longest lines first.
+Rip up the affected copper first, make the change, re-route, longest lines first. That goes for a part too:
+moving, swapping or re-syncing one with copper on its pads leaves the copper detached, and KiCad may refuse the
+update. Rip up what touches its pads first (`query` the part for the uuids, then `rip_up(items=…)`); never delete
+the footprint to get past a refusal. After any Konnect move, the next reply's `changes.detached` lists the copper
+left behind, pad by pad: rip it up or route it again, then `board_status`.
 
 ## Useful parameters
 
@@ -103,8 +120,9 @@ Rip up the affected copper first, make the change, re-route, longest lines first
   can't be finished clean, report the measurement (gap needed vs. available, the parts in the way) and a proposed
   change, and let the human decide.
 - **Rip up your own mistakes; don't draw around them.** Locked items are never removed (`LOCKED` names them).
-- **CHOICE goes to the human.** Give both options (length, vias, `pours_cut`); commit the pick with
-  `commit_copper(check_id=…)`. Collect a group's CHOICEs and ask once, unless the human wants each one.
+- **CHOICE goes to the human**, unless they set a policy at the start. Give both options (length, vias,
+  `pours_cut`); commit the pick with `commit_copper(check_id=…)`. Collect a group's CHOICEs and ask once, unless
+  the human wants each one. Never take one silently.
 - **POUR ISLANDS** means your copper cut a pour: tie it back (`to: "copper"`) or move the route.
 - **EDITOR_BUSY**: say once "press Esc in KiCad", keep planning, commit later. No retry loops.
 - **The human edits too.** On `board_changed` or `footprints_moved`, call `board_status` before planning on.

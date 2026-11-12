@@ -34,6 +34,7 @@ from .tools import diagnose, edit, published, query, read, routing, select
 
 TOOL_MODULES = (read, select, edit, routing, query, diagnose)
 HIGHLIGHT_FILE = '.waymark_highlight.json'
+DETACHED_PADS = 20                 # board_changed: the pads listed in changes.detached
 CHANGED_NETS = 20                  # board_changed: the nets listed in changes.by_net, most changed first
 DEFAULT_RUN_ROOT = Path('~/.cache/waymark/runs')
 
@@ -225,7 +226,7 @@ class Waymark:
         """Run one tool call. Returns (envelope dict, png path or None)."""
         args = dict(args or {})
         tool = self.tools.get(name)
-        note = rules_note = None
+        note = rules_note = moved_note = None
         ctx = None
         board = changes = None
         changed = False
@@ -270,9 +271,15 @@ class Waymark:
                     if len(nets) > CHANGED_NETS:              # a big edit: the nets that changed most, and a count
                         changes['by_net'] = dict(nets[:CHANGED_NETS])
                         changes['more_nets'] = len(nets) - CHANGED_NETS
+                    if changes['detached']:                   # report, don't refuse: the agent decides (§4.7)
+                        det = changes['detached']
+                        moved_note = (f"{sum(len(d['items']) for d in det)} tracks and vias no longer reach "
+                                      f"{', '.join(d['pad'] for d in det[:6])}{' …' if len(det) > 6 else ''} "
+                                      '(moved or removed parts): rip them up or route them again')
+                        changes['detached'] = det[:DETACHED_PADS]
                 if self.last_rules is not None and self.last_rules != rules['key']:
                     changed = True
-                    changes = changes or {'by_net': {}, 'footprints_moved': []}
+                    changes = changes or {'by_net': {}, 'footprints_moved': [], 'detached': []}
                     changes['rules'] = {'nets': rules['differs'][:50], 'live': rules['live']}
                     rules_note = ('net classes or design rules changed' + (
                         f" ({len(rules['differs'])} nets differ from the saved .kicad_pro: KiCad's live classes are used)"
@@ -282,7 +289,7 @@ class Waymark:
             self.last_fp, self.last_text, self.last_board, self.last_rules = fp, text, board, rules['key']
             ctx = Context(self, args, board, text, fp, call_no, rules)
             res = tool.handler(ctx)
-            note = '; '.join(n for n in (note, rules_note) if n) or None
+            note = '; '.join(n for n in (note, moved_note, rules_note) if n) or None
             summary = res.summary if not note else f'{res.summary} ({note})'
             env = envelope(name, summary=summary, board=board, board_changed=changed, changes=changes,
                            progress=self.run.progress(), truncated=ctx.cap.truncated, fields=res.fields)

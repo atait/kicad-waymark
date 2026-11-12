@@ -157,6 +157,9 @@ def _cause_text(ref, cause, rid_of):
         return f'{lead}: a board-level mask aperture is in the way; keep the copper outside its outline'
     if cause == 'drc':
         kinds = sorted({p['kind'] for p in ref['problems']})
+        hint = next((p['hint'] for p in ref['problems'] if p.get('hint')), None)
+        if hint:
+            return f"{lead} ({', '.join(kinds)}): {hint}"
         return f"{lead} ({', '.join(kinds)}): read refusal.problems and move the copper"
     near = ', '.join(f"{b['ref']} ({b['net']})" if b['net'] else b['ref'] for b in bl[:3])
     return f'{lead}; near {near}: a new landmark, another layer, or rip up' if near else f'{lead}: a new landmark or another layer'

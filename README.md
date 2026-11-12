@@ -1,23 +1,61 @@
 # Waymark
 
-Waymark is an MCP server that lets an agent (Claude Code) route copper on the board open in KiCad's PCB editor,
-on stock KiCad 10.0.x, while you watch. It plans connections with its engine, octiroute (octilinear walkaround,
-exact clearances, pinned landmarks, soft lanes), checks every route exactly and with kicad-cli's refill DRC
-before writing, commits each route as one undo step through KiCad's IPC API, rips up whole connections, and
-never saves your file.
+Waymark lets an AI agent (Claude Code) route copper on the board you have open in KiCad's PCB editor, while you
+watch. It is an MCP server for stock KiCad 10.0.x: no fork and nothing to build.
 
-**How it differs from Konnect.** Konnect is a general-purpose KiCad MCP server (schematic, parts, rules, board
-edits, exports) whose copper tools draw a segment or a via at a time, with no planner or refill DRC behind each
-write. Waymark does only copper, whole connections at a time and checked before they are written, so the two run
-side by side: Waymark for routing, Konnect for everything else, with Konnect's drawing and file-saving DRC tools
-denied.
+The agent says what to connect and how to steer it. Waymark's engine, octiroute, finds the path, checks that it is
+legal, and writes it to the live board as one undo step. Placement, pin assignment, rules and saving stay yours.
 
-**How it differs from KRT (KiCadRoutingTools).** KRT is an autorouter (octilinear A*, rip-up and reroute,
-differential pairs, fanout) that you run over a board from its CLI or plugin. Waymark is not an autorouter: the
-agent decides the order, landmarks, layers and lanes of each connection, sees every refusal with its cause, and
-each route lands on the live board as its own undo step that you can inspect or Ctrl+Z.
+## Why route this way
 
-Tools: `board_status`, `render`, `query`, `diagnose`, `get_selection`, `highlight`, `snapshot_to_disk`, `check_copper`,
+- **Nothing lands unchecked.** Every route is planned first, then checked twice: exact clearances in the engine,
+  and kicad-cli's DRC after a zone refill. Copper that adds a new DRC error is not committed.
+- **Every change is one Ctrl+Z.** A commit, a rip-up or a refill is a single undo step in KiCad, so a wrong
+  route is cheap. Waymark never saves your file.
+- **A refusal says why.** A route that can't be built comes back with a cause and what is in the way: an earlier
+  route, a landmark, a pad, a thermal that would starve. The agent changes that instead of retrying.
+- **DRC as a difference.** `board_status` compares the board with how the session found it: problems the routing
+  added, other new problems, problems that were already there, and problems resolved. You can tell the agent's
+  damage from your own waivers.
+- **Intent, not coordinates.** The agent names endpoints, layers, landmarks ("via here") and lanes ("run along
+  y = 12"). The engine owns the geometry. A ground or power net is one request: a tree that tees into the
+  nearest copper of the net.
+- **It looks upstream before it searches harder.** `diagnose` finds crossing buses, pads with no way out and net
+  classes too wide for their gaps, in seconds and before any routing. When the real fix is a rotated part or two
+  swapped pins, the agent proposes that to you.
+- **Design trade-offs come to you.** When a via-free detour and a shorter route with vias are both legal and
+  materially different, you get both with their numbers (a CHOICE), unless you authorised the default.
+- **You can watch and point.** Routes appear in KiCad as they commit. A viewer pane shows each plan before it
+  is written, `highlight` shows you what the agent means, and "route between what I selected" works.
+
+## How it compares
+
+| | Batch autorouter (Freerouting, KRT) | Agent drawing tracks itself (Konnect's copper tools) | Waymark |
+|---|---|---|---|
+| Unit of work | The whole board, or a list of nets | One segment or via | One connection or one net |
+| Who decides order, layers and corridors | The router's cost function | The agent, by guessing coordinates | The agent, by intent; the engine finds the path |
+| Legality | Checked by the router | Found afterwards from DRC | Checked before the write, engine and KiCad DRC |
+| When it fails | Unrouted nets at the end | A DRC error to fix | A refusal with its cause, nothing written |
+| Where the result lands | Imported or written back as a batch | The live board, a piece at a time | The live board, one undo step per commit |
+
+**Beside Konnect.** Konnect is a general-purpose KiCad MCP server (schematic, parts, rules, board edits,
+exports). Its copper tools draw a segment or a via at a time, with no planner or refill DRC behind each write.
+Waymark does only copper. Run them side by side: Waymark for routing, Konnect for everything else, with Konnect's
+drawing and file-saving DRC tools denied.
+
+**Not an autorouter.** KRT (KiCadRoutingTools) is one: octilinear A*, rip-up and reroute, differential pairs and
+fanout, run over a board from its CLI or plugin. Waymark doesn't finish a board by itself. The agent decides the
+order, landmarks, layers and lanes of each connection, and you can inspect or undo each one.
+
+## What it doesn't do
+
+Through vias only. Walkaround, no shove. No arcs, differential pairs or length tuning. Custom `.kicad_dru` rules
+are not modelled while planning (KiCad's DRC still applies them at the check). It doesn't move parts, create zones
+or edit the schematic: that is Konnect's side, or yours.
+
+## Tools
+
+`board_status`, `render`, `query`, `diagnose`, `get_selection`, `highlight`, `snapshot_to_disk`, `check_copper`,
 `route_batch`, `commit_copper`, `rip_up`, `refill_zones`. The contract is [docs/TOOLS.md](docs/TOOLS.md).
 
 ## Install
