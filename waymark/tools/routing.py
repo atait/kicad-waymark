@@ -36,7 +36,8 @@ POINT = {'type': 'object', 'properties': {'x': NUM, 'y': NUM, 'layer': {'type': 
          'additionalProperties': False}
 ENDPOINT = {'oneOf': [{'type': 'string'}, POINT], 'description': 'REF.PAD, REF.PAD@x,y, or {x, y, layer?} on net copper.'}
 TO_END = {'oneOf': [{'type': 'string'}, POINT], 'description': 'As from, or "copper": the nearest copper of the net not '
-          'yet joined to from (a via or a point on a track).'}
+          'yet joined to from (a via or a point on a track); or "pour": one stitch (a short track, and a via when the '
+          "pour is on another layer) into the net's main pour as the last DRC refilled it."}
 LANDMARK = {'type': 'object', 'properties': {'x': NUM, 'y': NUM, 'layer': {'type': 'string'},
                                              'layers_after': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1}},
             'required': ['x', 'y'], 'additionalProperties': False}
@@ -269,6 +270,75 @@ def copper_targets(board, net, start, extra=(), k=COPPER_ANCHORS):
         raise ValueError(f'no copper of {net} outside what is already joined to the start: route to a pad instead')
     cands.sort(key=lambda c: c['distance_mm'])
     return cands[:k]
+
+
+# ---------------------------------------------------------------------------- "pour": one stitch to the net's main pour
+POUR_TARGET = 'pour'
+POUR_REACH = 8.0          # mm from the start searched for a stitch spot
+POUR_STEP = 0.25
+POUR_ANCHORS = 10
+POUR_VIA_COST = 1.0       # a spot that needs a via ranks as if this many mm further
+
+
+def pour_targets(board, refilled, net, start, width, via):
+    """Where one stitch may land to join `start` (a pad spec or (x, y)) to the net's main pour, as the refill DRC
+    filled it: a point inside the main piece's fill on a layer the start is on (a track into the fill), or on
+    another layer where a through via fits (a track, then one via). Nearest first, at most POUR_ANCHORS:
+    [{spec, x, y, layer, via, distance_mm}]. Raises ValueError with what it found when there is nowhere."""
+    import numpy as np
+    import shapely
+    import octiroute
+    from ..nets import pour_pieces
+    if refilled is None:
+        raise ValueError('to "pour" needs the refilled board of the last DRC, which is gone: call board_status first')
+    ps = pour_pieces(refilled, net)
+    main = ps[0] if ps else None
+    if main is None or not main['fills']:
+        raise ValueError(f'{net} has no filled pour to stitch to (zones are made with Konnect, then refill_zones)')
+    t = board.target(start) if isinstance(start, str) else None
+    if t is not None:
+        if board.pad_name(t['anchors'][0][2]) in main['pads'] and len(t['anchors']) == 1:
+            raise ValueError(f'{start} is already on the main piece of the {net} pour')
+        (sx, sy), lays = t['anchors'][0][0], set(t['anchors'][0][1] or board.copper)
+    else:
+        (sx, sy), lays = start, set(board.copper_under(start, net)) or set(board.copper)
+    n = int(POUR_REACH / POUR_STEP)
+    gx, gy = np.meshgrid(sx + POUR_STEP * np.arange(-n, n + 1), sy + POUR_STEP * np.arange(-n, n + 1))
+    gx, gy = gx.ravel(), gy.ravel()
+    d = np.hypot(gx - sx, gy - sy)
+    keep = d <= POUR_REACH
+    gx, gy, d = gx[keep], gy[keep], d[keep]
+    rt = octiroute.Router(board, net, width, via[0], via[1], board.copper)
+    track_layer = next(l for l in board.copper if l in lays)
+    cands = []
+    for lay, poly in main['fills']:
+        same = lay in lays
+        inner = poly.buffer(-((width if same else via[0]) / 2 + 0.05))
+        if inner.is_empty:
+            continue
+        hit = shapely.contains_xy(inner, gx, gy)
+        cands += [(float(d[i]) + (0.0 if same else POUR_VIA_COST), float(gx[i]), float(gy[i]), lay, not same)
+                  for i in np.flatnonzero(hit)]
+    cands.sort()
+    out, seen = [], set()
+    for rank, x, y, lay, needs_via in cands:
+        if len(out) >= POUR_ANCHORS or len(seen) > 400:
+            break
+        if (round(x, 3), round(y, 3)) in seen:
+            continue
+        seen.add((round(x, 3), round(y, 3)))
+        if needs_via and not rt.via_ok((x, y)):
+            continue
+        on = lay if not needs_via else track_layer
+        out.append({'spec': f'{x:.6f},{y:.6f},{on}', 'x': round(x, 6), 'y': round(y, 6), 'layer': lay, 'via': needs_via,
+                    'distance_mm': round(math.hypot(x - sx, y - sy), 3)})
+    if not out:
+        near = min((poly.distance(shapely.Point(sx, sy)), lay) for lay, poly in main['fills'])
+        raise ValueError(f"no stitch spot within {POUR_REACH:g} mm of the start: the main piece of the {net} pour is "
+                         f"{near[0]:.2f} mm away on {near[1]}" + ('' if not cands else
+                         ', but no via fits where it is whole (clearances, holes or pads in the way)')
+                         + '. Route to "copper", or see board_status islands')
+    return out
 
 
 def reached_copper(cands, tracks, vias, start):
@@ -514,9 +584,19 @@ def route_batch(ctx):
             r.update(status='ERROR', error=f'FROZEN: {net} is frozen (WAYMARK_FROZEN_NETS)')
             return r
         budget = min(c.get('time_budget_s', 10.0), max(left, 1.0))
-        cands = None
+        cands = pour = None
         try:
-            if c['to'] == COPPER_TARGET:                     # the nearest copper of the net not joined to from
+            if c['to'] == POUR_TARGET:                       # one stitch into the net's main pour (§4.11)
+                if net is None:
+                    raise ValueError('to "pour" needs from to be a pad of the net, or net')
+                start = c['from'] if isinstance(c['from'], str) else (c['from']['x'], c['from']['y'])
+                w0, vd0, vdr0 = board.net_rules(net)
+                try:
+                    pour = pour_targets(board, ctx.refilled(), net, start, c.get('width', w0), c.get('via', [vd0, vdr0]))
+                except SystemExit as e:
+                    raise ValueError(str(e).replace('octiroute: ', ''))
+                c = dict(c, to=';'.join(t['spec'] for t in pour) + ';', net=net, vias=False)
+            elif c['to'] == COPPER_TARGET:                   # the nearest copper of the net not joined to from
                 if net is None:
                     raise ValueError('to "copper" needs from to be a pad of the net, or net')
                 start = c['from'] if isinstance(c['from'], str) else (c['from']['x'], c['from']['y'])
@@ -533,6 +613,18 @@ def route_batch(ctx):
         res, _ = octiroute.route_one(board, spec, {}, None)
         took.append(time.perf_counter() - t_conn)
         st['over'] = max(st['over'], took[-1] - budget - VIA_FREE_S)
+        if pour is not None and res['status'] in ('ok', 'ok_with_problems') and res['tracks']:
+            a, b = (res['tracks'][0]['x1'], res['tracks'][0]['y1']), (res['tracks'][-1]['x2'], res['tracks'][-1]['y2'])
+            hit = min(pour, key=lambda t: min(math.dist((t['x'], t['y']), a), math.dist((t['x'], t['y']), b)))
+            if hit['via']:                                 # the stitch itself
+                w0, vd0, vdr0 = board.net_rules(net)
+                vd, vdr = c.get('via', [vd0, vdr0])
+                res['vias'] = res['vias'] + [{'x': hit['x'], 'y': hit['y'], 'size': vd, 'drill': vdr}]
+                res['via_count'] = len(res['vias'])
+            res['to_pad'] = None
+            r['to_copper'] = {'kind': 'pour', 'x': hit['x'], 'y': hit['y'], 'layer': hit['layer'], 'uuid': None, 'route': None}
+        elif pour is not None:
+            res['to_pad'] = None
         if cands is not None:
             t0 = res['tracks'][0] if res['tracks'] else None
             res['to_pad'] = None
@@ -715,6 +807,7 @@ def route_batch(ctx):
             try:
                 made = ctx.live.create_copper([dict(t, net=r['net']) for t in r['tracks']],
                                               [dict(v, net=r['net']) for v in r['vias']], msg)
+                run.fill_stale = True
             except WaymarkError as e:
                 if e.code != 'EDITOR_BUSY':
                     raise
@@ -828,7 +921,7 @@ def route_batch(ctx):
     if detail == 'ids':                                    # the created uuids, by route
         fields['created'] = {r['route_id']: r['created'] for r in results if r['committed']}
     if detail != 'full':                                   # one line per connection; the objects with full
-        fields = {k: v for k, v in fields.items() if k != 'connections'}
+        fields = {k: v for k, v in fields.items() if k not in ('connections', 'closes')}   # closes: in the summary
         fields['lines'] = [_line(r, dry) for r in results]
     fields['detail'] = detail
     nets = tuple(sorted({r['net'] for r in results if r['net']}))

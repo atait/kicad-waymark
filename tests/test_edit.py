@@ -263,7 +263,7 @@ def test_rip_up_bad_input(server, params, code):
 def test_rip_up_between_two_pads(server):
     idx = BoardText(server.live.text)
     out = {u for u, d in {**idx.tracks, **idx.vias}.items() if d['net'] == '/OUT'}
-    env, _ = call(server, 'rip_up', net='/OUT', between=['U1.3', 'D1.1'])
+    env, _ = call(server, 'rip_up', net='/OUT', between=['U1.3', 'D1.1'], detail='ids')
     assert env['removed']['tracks'] == 4 and env['removed']['vias'] == 2 and set(env['removed']['uuids']) == out
     assert env['undo_message'] == 'Waymark: rip up /OUT U1.3-D1.1'
     assert not {u for u, d in {**BoardText(server.live.text).tracks, **BoardText(server.live.text).vias}.items()
@@ -328,8 +328,7 @@ def test_rip_up_removes_vias_left_without_a_track(server):
     env, _ = call(server, 'commit_copper', **LED_A)
     tracks = env['created']['tracks']
     env, _ = call(server, 'rip_up', items=[tracks[2]])     # the B.Cu run: each via still meets an F.Cu track
-    assert env['removed'] == {'tracks': 1, 'vias': 0, 'by_net': {'/LED_A': {'tracks': 1, 'vias': 0}},
-                              'uuids': [tracks[2]]}
+    assert env['removed'] == {'tracks': 1, 'vias': 0, 'by_net': {'/LED_A': {'tracks': 1, 'vias': 0}}}   # no uuids unless asked
     env, _ = call(server, 'rip_up', items=[tracks[0], tracks[1], tracks[3], tracks[4]])
     assert env['removed']['tracks'] == 4 and env['removed']['vias'] == 2 and 'left with no track' in env['summary']
 
@@ -351,7 +350,7 @@ def test_rip_up_keeps_a_stitching_via(server):
 
 def test_rip_up_dry_run_highlights_and_removes_nothing(server):
     before = server.live.text
-    env, _ = call(server, 'rip_up', net='/OUT', between=['U1.3', 'D1.1'], dry_run=True)
+    env, _ = call(server, 'rip_up', net='/OUT', between=['U1.3', 'D1.1'], dry_run=True, detail='ids')
     assert env['dry_run'] and env['removed']['tracks'] == 4 and env['undo_message'] is None
     assert server.live.text == before and server.live.commits == []
     assert set(server.live.selection) == set(env['removed']['uuids'])
@@ -532,3 +531,28 @@ def test_refill_zones_editor_busy_refills_nothing(server):
     env, _ = call(server, 'refill_zones')
     assert env['error']['code'] == 'EDITOR_BUSY' and 'Nothing was refilled' in env['error']['message']
     assert server.live.text == before and server.live.commits == [] and server.live.log.count('refill_zones') == 3
+
+
+# ---------------------------------------------------------------------------- smaller replies, live route list
+def test_ripped_up_routes_leave_the_route_list_and_nets_filters_it(server):
+    env, _ = call(server, 'commit_copper', **LED_A)
+    rid = env['route_ids'][0]
+    st, _ = call(server, 'board_status', sections=['routes'], nets=['/OUT'])
+    assert st['routes'] == []                                    # the nets filter applies
+    st, _ = call(server, 'board_status', sections=['routes'], nets=['/LED_A'])
+    assert [r['route_id'] for r in st['routes']] == [rid]
+    r = call(server, 'render', image=False)[0]
+    assert r['fill_stale'] == bool(BoardText(server.live.text).zones)
+    call(server, 'rip_up', route_id=rid)
+    st, _ = call(server, 'board_status', sections=['routes'])
+    assert st['routes'] == [] and '1 ripped-up routes not listed' in st['summary']
+
+
+def test_query_by_net_alone_covers_the_board(server):
+    idx = BoardText(server.live.text)
+    env, _ = call(server, 'query', nets=['/OUT'], kinds=['track', 'via'], limit=1000)
+    assert {i['uuid'] for i in env['items']} == {u for u, d in {**idx.tracks, **idx.vias}.items() if d['net'] == '/OUT'}
+    env, _ = call(server, 'query', nets=['<no net>'], kinds=['track', 'via'])
+    assert env['ok'] and all(i['net'] in (None, '') for i in env['items'])
+    env, _ = call(server, 'query')
+    assert env['error']['code'] == 'BAD_INPUT'

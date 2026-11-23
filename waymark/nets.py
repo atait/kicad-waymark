@@ -336,3 +336,117 @@ class NetEntry:
                 if p is not tree and self._wanted(p) and self._key(p) not in self.done
                 and not (self.topo == 'trunk' and any(it.route == self.trunk_name or (self.trunk_uuids and it.uuid in self.trunk_uuids)
                                                       for it in p['copper']))]
+
+
+# ---------------------------------------------------------------------------- pours: the pieces a refill left
+def pour_pieces(board, net):
+    """The net's copper and zone fills as the board holds them, in joined pieces, largest first:
+    [{main, pads [name], vias, tracks, layers, area_mm2, at [x, y], fills [(layer, polygon)], items}].
+    `board` should be a refilled model (Context.refilled) so the fills are what DRC judged. The main piece is the
+    one with the most pads (then the most fill). `at` is a point inside the piece's largest fill, or on its copper
+    when it has no fill: somewhere to look, and to start a route from. A piece of fill touching no pad, via or
+    track is listed too (`pads` empty): KiCad may drop such islands or flag them isolated_copper."""
+    items = [it for it in board.items if it.net == net and it.kind in ('pad', 'track', 'arc', 'via') and it.clr != 'hole']
+    fills = [(lay, poly) for n, lay, poly in board.fills() if n == net and not poly.is_empty]
+    geoms = [it.geom for it in items] + [p for _, p in fills]
+    layers = [it.layers for it in items] + [{lay} for lay, _ in fills]
+    parent = list(range(len(geoms)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    if geoms:
+        tree = STRtree(geoms)
+        for i, g in enumerate(geoms):
+            for j in tree.query(g, predicate='intersects'):
+                j = int(j)
+                if j > i and layers[i] & layers[j]:
+                    parent[find(i)] = find(j)
+    groups = {}
+    for i in range(len(geoms)):
+        groups.setdefault(find(i), []).append(i)
+    out = []
+    for members in groups.values():
+        its = [items[i] for i in members if i < len(items)]
+        fl = [fills[i - len(items)] for i in members if i >= len(items)]
+        pads = [it for it in its if it.kind == 'pad']
+        area = sum(p.area for _, p in fl)
+        if fl:
+            q = max(fl, key=lambda f: f[1].area)[1].representative_point()
+        else:
+            first = (pads or its)[0]
+            q = first.geom.representative_point()
+        out.append({'pads': sorted(board.pad_name(it) for it in pads), 'vias': sum(1 for it in its if it.kind == 'via'),
+                    'tracks': sum(1 for it in its if it.kind in ('track', 'arc')),
+                    'layers': [l for l in board.copper if any(l == lay for lay, _ in fl) or any(l in it.layers for it in its)],
+                    'area_mm2': round(area, 2), 'at': [round(q.x, 3), round(q.y, 3)], 'fills': fl, 'items': its})
+    out.sort(key=lambda p: (-len(p['pads']), -p['area_mm2']))
+    for k, p in enumerate(out):
+        p['main'] = k == 0
+    return out
+
+
+def piece_text(p, net):
+    """One piece in a line: where it is, how big, what it holds."""
+    holds = (', '.join(p['pads'][:6]) + (f' and {len(p["pads"]) - 6} more pads' if len(p['pads']) > 6 else '')) or 'no pad'
+    extra = ', '.join(f'{n} {w}{"s" if n != 1 else ""}' for n, w in ((p['vias'], 'via'), (p['tracks'], 'track')) if n)
+    fill = f"{p['area_mm2']:g} mm² of fill" if p['area_mm2'] else 'no fill'
+    return (f"{net} {'main piece' if p['main'] else 'island'} at ({p['at'][0]:g}, {p['at'][1]:g}) on "
+            f"{'+'.join(p['layers']) or '?'}: {fill}, holds {holds}" + (f' ({extra})' if extra else ''))
+
+
+def stitch_spot(piece, main, via_d, margin=0.05):
+    """A place for one via that would join `piece` to `main`: inside the fill of each on different layers, with the
+    via's whole pad in both (so the refill keeps them joined). (x, y, layer of piece, layer of main) or None. The
+    spot is a candidate: check_copper (or route_batch to "pour") still judges it."""
+    r = via_d / 2 + margin
+    best = None
+    for la, pa in piece['fills']:
+        a = pa.buffer(-r)
+        if a.is_empty:
+            continue
+        for lb, pb in main['fills']:
+            if lb == la or not pa.intersects(pb):
+                continue
+            both = a.intersection(pb.buffer(-r))
+            if not both.is_empty and both.area > 0 and (best is None or both.area > best[0]):
+                q = both.representative_point()
+                best = (both.area, (round(q.x, 3), round(q.y, 3), la, lb))
+    return best[1] if best else None
+
+
+def islands(board, net, limit=12):
+    """What is cut off from the net's main piece (docs/TOOLS.md §4.11): {net, pieces, main (text), islands
+    [{at, layers, area_mm2, pads, vias, tracks, nearest_main {mm, at, layer}, stitch {x, y, layers} | None, text}]},
+    nearest the main piece first. None when the net is in one piece."""
+    from shapely.ops import nearest_points, unary_union
+    ps = pour_pieces(board, net)
+    if len(ps) < 2:
+        return None
+    main = ps[0]
+    via_d = board.net_rules(net)[1]
+    main_shapes = [(lay, poly) for lay, poly in main['fills']] + [(sorted(it.layers)[0], it.geom) for it in main['items']]
+    out = []
+    for p in ps[1:]:
+        shape = unary_union([poly for _, poly in p['fills']] + [it.geom for it in p['items']])
+        near = None
+        for lay, g in main_shapes:
+            d = shape.distance(g)
+            if near is None or d < near[0]:
+                near = (d, lay, g)
+        q = nearest_points(shape, near[2])[1] if near else None
+        st = stitch_spot(p, main, via_d)
+        e = {'at': p['at'], 'layers': p['layers'], 'area_mm2': p['area_mm2'], 'pads': p['pads'][:12], 'vias': p['vias'],
+             'tracks': p['tracks'],
+             'nearest_main': {'mm': round(near[0], 3), 'at': [round(q.x, 3), round(q.y, 3)], 'layer': near[1]} if near else None,
+             'stitch': {'x': st[0], 'y': st[1], 'layers': [st[2], st[3]]} if st else None}
+        e['text'] = piece_text(p, net) + (
+            f"; one via at ({st[0]:g}, {st[1]:g}) would join its {st[2]} fill to the main piece's {st[3]} fill"
+            if st else f"; nearest main-piece copper {near[0]:.2f} mm away at ({q.x:g}, {q.y:g}) on {near[1]}"
+            if near else '')
+        out.append(e)
+    out.sort(key=lambda e: (e['nearest_main'] or {}).get('mm', 0))
+    return {'net': net, 'pieces': len(ps), 'main': piece_text(main, net), 'islands': out[:limit],
+            'more': max(0, len(out) - limit)}

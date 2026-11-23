@@ -14,6 +14,9 @@ The engine routes one connection at a time, shortest first. It never moves parts
 ## Before routing
 
 - **Preconditions:** a closed Edge.Cuts outline (the engine refuses without one) and the zones in place.
+- **Net classes first.** `board_status(sections: ["rules"])` shows the classes KiCad is using now. If they are
+  not what the board needs (still the defaults, or no Power class), get them set (Konnect, or the human) before
+  routing. Passing `width` and `via` on every connection all session means this step was skipped.
 - **Placement first.** The first `board_status` shows what is wrong before any copper: its "unchanged since the
   session start" line counts `courtyards_overlap` and `starved_thermal`. Fix overlaps with Konnect and take
   starved thermals to the human (below) before routing round them.
@@ -36,7 +39,8 @@ The engine routes one connection at a time, shortest first. It never moves parts
 
 Route in groups, most constrained first. Within that:
 1. High-current straps and Kelvin pairs, before anything that could take their corridors.
-2. Planes: zones (Konnect `add_zone`, decided with the human), then `refill_zones`, then plane fanout.
+2. Planes: zones (Konnect `add_zone`, decided with the human), then `refill_zones`, then plane fanout
+   (see "Ground and pours").
 3. Long inter-block lines of a fine-pitch IC **before** its local passives. Local parts packed against a pin row
    wall in the far pins.
 4. Local links, decoupling, and the rest.
@@ -57,8 +61,10 @@ engine doesn't have.
    about. `board_status` gives rules and capabilities only with `sections`; render returns the picture only with
    `image: true` (the human's viewer pane always gets it).
 2. **Plan without writing.** `route_batch(dry_run=true)` on 3–6 long connections, or more short ones. Set
-   `time_budget_s` on each connection; the call-level budget covers the whole call, and the batch stops starting
-   connections before it runs out: the NOT_TRIED rest come with an estimate, so send them in the next call. Read
+   `time_budget_s` on each connection (10–15 s for a short one; raise it only after a `budget` refusal) and keep
+   the sum in one call under about 100 s, or the client's own limit sends the call to the background. The batch
+   stops starting connections before its budget runs out: the NOT_TRIED rest come with an estimate, so send them in
+   the next call. Read
    every BLOCKED `cause`:
    - `order`: the refusal names the route in the way: reorder, or rip it up;
    - `landmark`: move that landmark out of the other item's clearance;
@@ -70,7 +76,8 @@ engine doesn't have.
 3. **Review the plan, not just the status.** REACHED means legal, not good. Render it
    (`render(region={plan: "last"}, image=true)`: the plan over the dimmed board): walls round a chip's other pins,
    detours, stubs and via forests are common. `diagnose(checks=["impact"], plan=[check ids])` lists the open
-   connections the plan would cut off or lengthen. Drop the bad ones.
+   connections the plan would cut off or lengthen, and the pads it would fence off from their pour (`pour_cut`).
+   Drop the bad ones.
 4. **Commit what you approved:** `commit_copper(check_id=[…])` commits exactly those planned routes, one undo
    step per call. Commit nothing you haven't looked at.
 5. **Copper the engine won't build** (nested buses, via fields, plane fanout): design it yourself, `check_copper`,
@@ -78,6 +85,22 @@ engine doesn't have.
 6. **Verify with evidence:** `board_status` after each group. Counts come from replies, never from memory.
 7. **Finish:** `refill_zones` once, then `board_status` for the final count. Tell the human what is done, what is
    open, and to save in KiCad.
+
+## Ground and pours
+
+A pad joins its pour by fill, not by a track, so the tools above see it differently:
+- **Where the pieces are.** When `board_status` shows an open connection ending on "a piece of the pour", read its
+  `islands` lines: each cut-off piece with a point inside it, its layers, the pads it holds, and either a spot
+  where one via would join it or how far the main piece is.
+- **One stitch, not a route.** `route_batch` with `{from: "U1.14", to: "pour"}` adds a short track and, if the pour
+  is on another layer, one via. Use it for every pad or island that should be on the pour. A ground tie that
+  comes back longer than a few millimetres or with more than one via is wrong: rip it up and stitch.
+- **A stitch you designed that closes nothing:** `check_copper`'s summary says which layers' fill the via touched
+  and which piece it landed in. Move it to the island's `stitch` spot, or to where both fills are whole.
+- **Pictures lag.** `render` draws the live board's fills, and DRC judges a refilled copy. When the reply says
+  `fill_stale`, call `refill_zones` before trusting what the picture shows of a pour.
+- **Don't fence pads in.** Two legal tracks either side of a ground pin can cut it off on that layer. Run `impact`
+  on plans that pass close to pour-connected pads, and stitch such pads before routing round them.
 
 ## When a route is bad, look upstream
 
@@ -106,12 +129,13 @@ left behind, pad by pad: rip it up or route it again, then `board_status`.
 ## Useful parameters
 
 - Endpoints: `REF.PAD@x,y` picks one copy of a duplicated pad number; `to: "copper"` ends on the nearest copper
-  of the net (a single tee, and a way out of pad-pitch knots: route from the far end); `to: {x, y,
-  layer}` ends on a point, e.g. a plane.
+  of the net (a single tee, and a way out of pad-pitch knots: route from the far end); `to: "pour"` is one stitch
+  into the net's main pour; `to: {x, y, layer}` ends on a point.
 - Per connection: `width`, `via: [diameter, drill]` (an array), `vias: false`, `layers`, `layers_after`,
   `landmarks` (with `layer`, the via goes exactly there), `lanes` (soft corridors), `time_budget_s`.
 - `rip_up`: by `route_id`, by `items` (UUIDs, the precise tool), by `net` + `between` two pads (refused at branch
-  points; the error names the junction), or by `region` with `nets` (or `all: true`). Dry-run a region rip right
+  points; the error names the junction), or by `region` with `nets` (or `all: true`). Replies count by net;
+  `detail: "ids"` lists the uuids. Dry-run a region rip right
   before it: a preview from before a commit no longer applies.
 
 ## Rules
@@ -130,13 +154,14 @@ left behind, pad by pad: rip it up or route it again, then `board_status`.
 - **Point, don't describe.** `highlight` shows the human what you mean; "route between what I selected" is
   `get_selection`.
 - **Geometry questions** (what is near this pad, which uuids are on this track, a part's pins and their
-  functions): `query`. Scripts that need more read the board from `snapshot_to_disk` (outside the project
+  functions, all copper of a net or with `"<no net>"`): `query`. Scripts that need more read the board from `snapshot_to_disk` (outside the project
   folder), never the saved file.
 
 ## Known limits
 
 Through vias only, walkaround (no shove), no arcs, no diff pairs or length tuning, trees grown greedily (nearest
-piece first: review the render), custom DRC rules not modelled, net-tie footprints treated as obstacles, zones not created
+piece first: review the render; a whole-net entry never ends a leg in the pour, so stitch pads with `to: "pour"`),
+no bus entry (N nets down one corridor: design it by script and `check_copper` it), custom DRC rules not modelled, net-tie footprints treated as obstacles, zones not created
 (use Konnect). `hygiene_short` and `pad_entry` warnings are usually cosmetic; act on them only when the render
 shows a real stub.
 

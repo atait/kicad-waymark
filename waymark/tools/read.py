@@ -35,12 +35,29 @@ def measure(ctx, record=True):
 def _where(e, copper):
     lays = e['layers'] or []
     lay = 'all layers' if len(lays) > 1 and len(lays) == len(copper) else '+'.join(lays) or '?'
+    if e['kind'] == 'zone':                        # KiCad gives the zone's anchor, not the cut-off piece: see islands
+        return f'a piece of the pour ({lay})'
     return f"{e['pad'] or e['kind']} ({e['x']:g}, {e['y']:g} {lay})"
 
 
 SECTIONS = ('open', 'drc', 'rules', 'capabilities', 'routes')
+FULL_LIST = 100                    # detail full: entries per list (a reply must fit the agent's context)
 OPEN_LINES = 40                    # more open connections than this (and no nets filter): summarised by net
 NET_LINES = 25                     # nets with a line of their own in a summary; the rest by name and count
+
+
+ISLAND_NETS = 4                    # nets whose pour pieces are located in one reply
+
+
+def _islands(ctx, nets):
+    """nets.islands for each of `nets` on the refilled copy of the board; [] when there is none or nothing is cut off."""
+    from ..nets import islands
+    if not nets:
+        return []
+    board = ctx.refilled()
+    if board is None:
+        return []
+    return [f for f in (islands(board, n) for n in nets) if f]
 
 
 def _open_line(e, copper):
@@ -104,8 +121,8 @@ def board_status(ctx):
         rows = by_net(octi, open_all, frozen=ctx.frozen)
         rows = [r for r in rows if r['net'] in want] if want else [r for r in rows if r['open'] or full]
         if full:
-            fields['unconnected'] = cap([_unconnected_out(e) for e in shown], 2000)
-            fields['by_net'] = cap(rows, 2000)
+            fields['unconnected'] = cap([_unconnected_out(e) for e in shown], FULL_LIST)
+            fields['by_net'] = cap(rows, FULL_LIST)
         elif len(shown) > OPEN_LINES and not want:
             rows.sort(key=lambda r: (-r['open'], str(r['net'])))
             lines = [_net_line(r, shown) for r in rows[:NET_LINES]]
@@ -119,12 +136,24 @@ def board_status(ctx):
         else:
             fields['open'] = cap([_open_line(e, idx.copper) for e in shown], 400)
             fields['open_summarised'] = False
+    if 'open' in sections:                             # where the cut-off pour pieces are (§4.11)
+        zone_nets = list(dict.fromkeys(e['net'] for e in shown if 'zone' in (e['from']['kind'], e['to']['kind'])))
+        found = _islands(ctx, zone_nets[:ISLAND_NETS])
+        if found:
+            fields['islands'] = ([{k: v for k, v in f.items()} for f in found] if full else
+                                 [ln for f in found for ln in [f['main']] + [i['text'] for i in f['islands']]
+                                  + ([f"{f['more']} more {f['net']} islands"] if f['more'] else [])])
     diff = drc_difference(drc, run.baseline, ctx.created_uuids)
     if 'drc' in sections:
         if full:
-            fields['new_drc'] = cap([problem(v, idx, True) for v in diff['new_routing'] + diff['new_other']], 500)
-            fields['drc_problems'] = cap(all_problems(drc, idx, diff['new_routing'] + diff['new_other']), 500)
-            fields['drc_resolved'] = cap([problem(v, idx, False) for v in diff['resolved']], 200)
+            def of_nets(ps):                               # with nets: only problems naming one of them
+                return [q for q in ps if not want or any(i['net'] in want for i in q['items'])]
+            new = diff['new_routing'] + diff['new_other']
+            fields['new_drc'] = cap(of_nets([problem(v, idx, True) for v in new]), FULL_LIST)
+            fields['drc_problems'] = cap(of_nets([q for q in all_problems(drc, idx, new) if not q['new']]), FULL_LIST)
+            fields['drc_resolved'] = cap(of_nets([problem(v, idx, False) for v in diff['resolved']]), FULL_LIST // 2)
+            if ctx.cap.truncated:
+                notes.append(f'lists capped at {FULL_LIST}: narrow with nets, or read snapshot_to_disk')
         else:
             fields['drc'] = _drc_lines(diff, idx)
     if 'rules' in sections:
@@ -142,11 +171,15 @@ def board_status(ctx):
     if 'capabilities' in sections:
         fields['capabilities'] = capabilities(ctx.has_dru(), kicad)
     if 'routes' in sections:
-        recs = list(run.routes.items())[-(500 if full else 100):]
-        fields['routes'] = ([{'route_id': rid, 'name': r['name'], 'nets': r['nets'], 'items': len(r['items'])}
-                             for rid, r in recs] if full else
-                            [f"{rid} {r['name']} ({', '.join(map(str, r['nets']))}; {len(r['items'])} items)"
-                             for rid, r in recs])
+        live = [(rid, r, sum(1 for it in r['items'] if it['uuid'] in idx.by_uuid)) for rid, r in run.routes.items()]
+        recs = [(rid, r, n) for rid, r, n in live if n and (not want or want & set(r['nets']))][-(500 if full else 100):]
+        fields['routes'] = ([{'route_id': rid, 'name': r['name'], 'nets': r['nets'], 'items': n}
+                             for rid, r, n in recs] if full else
+                            [f"{rid} {r['name']} ({', '.join(map(str, r['nets']))}; {n} items)"
+                             for rid, r, n in recs])
+        gone = sum(1 for _, _, n in live if not n)
+        if gone:
+            notes.append(f'{gone} ripped-up routes not listed')
     nets_open = len({e['net'] for e in open_all})
     nr = diff['new_routing']
     nr_err = sum(1 for v in nr if v.get('severity') == 'error')
@@ -257,6 +290,9 @@ def render(ctx):
             for e in unconnected(hit['result'], idx)] if hit else []
     if ov:
         title += f"  + {ov['check_id']} ({'ok' if ov['ok_copper'] else 'NOT ok'})"
+    stale = bool(run.fill_stale and idx.zones)
+    if stale:
+        title += '  [zone fills OLD: refill_zones]'
     image = p.get('image', False)
     size, secs = draw(octi, region, layers, nets, png, px_per_mm=p.get('px_per_mm'), title=title, ratsnest=rats,
                       overlay=ov, max_px=AGENT_PX if image else MAX_PX, dim=bool(plan))
@@ -268,8 +304,10 @@ def render(ctx):
     else:
         note = ''
     summary = (f'rendered {w:.1f} x {h:.1f} mm {where} on {", ".join(layers)}; overlay: {overlay}{note}; '
-               + ('image attached' if image else f'viewer pane updated, image not returned (image: true to see it)'))
-    fields = {'png_path': str(png), 'pane_updated': pane, 'region': region, 'layers': layers, 'overlay': overlay,
+               + ('image attached' if image else f'viewer pane updated, image not returned (image: true to see it)')
+               + ('; the zone fills drawn are from before the last copper change (DRC refills a copy): refill_zones '
+                  'to see them as DRC does' if stale else ''))
+    fields = {'fill_stale': stale, 'png_path': str(png), 'pane_updated': pane, 'region': region, 'layers': layers, 'overlay': overlay,
               'size_px': size, 'ratsnest': len(rats), 'seconds': secs}
     return Result(summary, fields, image=str(png) if image else None, nets=tuple(nets))
 

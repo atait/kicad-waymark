@@ -96,8 +96,45 @@ def _drc_with_copper(ctx, routes, cid):
     cap = ctx.cap
     return {'ran': True, 'seconds': secs, 'reused': None, 'new': cap(new, LIMITS['new']),
             'resolved': cap(resolved, LIMITS['resolved']), 'closes': closes,
+            'landed': _landed(files['pcb'], routes, closes, before.open),
             'unconnected_after': len(unc_after),
             'pour_islands': cap(pour_islands(before.open, unc_after, new, idx2), LIMITS['closes'])}, open_if, before.now
+
+
+def _landed(pcb, routes, closes, open_before):
+    """Why copper meant to tie a pour together closed nothing (docs/TOOLS.md §4.11): for each via of a net that has
+    an open pour connection and that this copper doesn't close, the fill it touches on each layer of the refilled
+    check copy, and the piece it ended up in. [] when there is nothing to explain."""
+    import octiroute
+    from shapely.geometry import Point
+    from ..nets import pour_pieces
+    pour_nets = {e['net'] for e in open_before if 'zone' in (e['from']['kind'], e['to']['kind'])}
+    todo = [(r['net'], v) for r in routes for v in r['vias'] if r['net'] in pour_nets and not closes.get(r['net'])]
+    if not todo:
+        return []
+    try:
+        board = octiroute.Board(str(pcb))
+    except SystemExit:
+        return []
+    out, pieces = [], {}
+    for net, v in todo[:8]:
+        ps = pieces.setdefault(net, pour_pieces(board, net))
+        disc = Point(v['x'], v['y']).buffer(v['size'] / 2, 8)
+        fills = [(lay, poly) for n, lay, poly in board.fills() if n == net]
+        touch = [l for l in board.copper if any(lay == l and poly.intersects(disc) for lay, poly in fills)]
+        miss = {l: round(min((poly.distance(disc) for lay, poly in fills if lay == l), default=-1.0), 3)
+                for l in board.copper if l not in touch}
+        mine = next((p for p in ps if any(it.kind == 'via' and it.geom.distance(Point(v['x'], v['y'])) < 1e-3
+                                          for it in p['items'])), None)
+        text = (f"via ({v['x']:g}, {v['y']:g}): touches {net} fill on {' and '.join(touch) or 'no layer'}"
+                + ''.join(f'; on {l} ' + ('there is no fill of the net' if d < 0 else f'the nearest fill is {d:g} mm away')
+                          for l, d in miss.items()))
+        if mine is not None:
+            text += ('; it is on the main piece, so it joins nothing new' if mine['main'] else
+                     f"; its piece is still an island (holds {', '.join(mine['pads'][:4]) or 'no pad'})")
+        out.append({'net': net, 'x': v['x'], 'y': v['y'], 'touches': touch, 'nearest_fill_mm': miss,
+                    'piece': None if mine is None else 'main' if mine['main'] else 'island', 'text': text})
+    return out
 
 
 def run_check(ctx, routes, drc=True, reuse=None):
@@ -179,6 +216,8 @@ def _drc_text(check):
     if warn:
         s += f'; {_plural(len(warn), "new DRC warning")} ({", ".join(sorted({p["kind"] for p in warn}))})'
     s += islands_text(d.get('pour_islands'))
+    if d.get('landed'):
+        s += '; closes nothing: ' + '; '.join(x['text'] for x in d['landed'][:2])
     if check['open_problems_if_committed'] is not None:
         s += f"; open problems {check['open_problems_now']} -> {check['open_problems_if_committed']} if committed"
     if d['reused']:
@@ -360,6 +399,7 @@ def commit_copper(ctx):
     vias = [dict(v, net=r['net']) for r in routes for v in r['vias']]
     try:
         made = ctx.live.create_copper(tracks, vias, message)
+        run.fill_stale = True
     except WaymarkError as e:
         if e.code == 'EDITOR_BUSY':
             e.message += ' Nothing was written; the check result is in the reply.'
@@ -684,7 +724,10 @@ def rip_up(ctx):
     nt = sum(1 for e in go if e['kind'] == 'track')
     nv = len(go) - nt
     cap = ctx.cap
-    fields = {'removed': {'tracks': nt, 'vias': nv, 'by_net': by_net, 'uuids': cap([e['uuid'] for e in go], LIMITS['listed'])},
+    removed = {'tracks': nt, 'vias': nv, 'by_net': by_net}
+    if p.get('detail') == 'ids':
+        removed['uuids'] = cap([e['uuid'] for e in go], LIMITS['listed'])
+    fields = {'removed': removed,
               'kept_locked': cap(kept_locked, LIMITS['listed']), 'kept_frozen': cap(kept_frozen, LIMITS['listed']),
               'skipped': cap(skipped, LIMITS['listed']), 'undo_message': None, 'dry_run': bool(p.get('dry_run')),
               'notes': notes, 'open_problems': {'before': run.now, 'after': run.now}}
@@ -718,6 +761,7 @@ def rip_up(ctx):
         raise
     ctx.adopt(ctx.live.get_string())
     left = [e['uuid'] for e in go if e['uuid'] in ctx.index().by_uuid]
+    run.fill_stale = True
     after = measure(ctx).now
     run.created -= {e['uuid'] for e in go}
     fields.update(undo_message=message, open_problems={'before': before, 'after': after})
@@ -744,6 +788,7 @@ def refill(ctx):
     before = ctx.fp
     ctx.live.refill_zones()
     ctx.adopt(ctx.live.get_string())                   # the new fills are Waymark's change, not the human's
+    ctx.run.fill_stale = False
     secs = round(time.perf_counter() - t0, 2)
     return {'refilled': True, 'zones': zones, 'seconds': secs, 'undo_message': REFILL_UNDO,
             'board_changed_by_fill': ctx.fp != before}
@@ -803,6 +848,8 @@ TOOLS = [
                                            'nets': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
                                            'all': {'type': 'boolean'}},
                             'required': ['x1', 'y1', 'x2', 'y2'], 'additionalProperties': False},
-                 'dry_run': {'type': 'boolean', 'description': 'Highlight and list what would go; remove nothing.'}}),
+                 'dry_run': {'type': 'boolean', 'description': 'Highlight and count what would go; remove nothing.'},
+                 'detail': {'type': 'string', 'enum': ['brief', 'ids'],
+                            'description': 'ids: also removed.uuids. Default brief: counts by net.'}}),
          rip_up),
 ]

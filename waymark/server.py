@@ -102,11 +102,24 @@ class Context:
             return hit['result'], 0, hit['call']
         out = self.run.dir / 'drc' / f'drc_{self.call:04d}.json'
         guard_write(out, self.project_dir)
-        result, secs = self.server.drc_runner(self.materialized()['pcb'], out)
+        # a copy of its own: the DRC writes the refilled fills into it, and the live copy must stay as KiCad has it
+        pcb = materialize(self.text, self.board, self.run.dir / 'refilled', project_dir=self.project_dir,
+                          pro=self.rules['pro'])['pcb']
+        result, secs = self.server.drc_runner(pcb, out)
         self.run.drc_runs += 1
         self.run.drc_seconds += secs
-        self.server.drc_cache.put(self.key, result, self.call, secs)
+        self.server.drc_cache.put(self.key, result, self.call, secs, pcb)
         return result, secs, None
+
+    def refilled(self):
+        """The board as the last refill DRC filled it (an octiroute model of the DRC's own copy): where the pours
+        really are now, whatever the live board still shows. None when that copy is gone."""
+        import octiroute
+        self.board_drc()
+        pcb = (self.server.drc_cache.get(self.key) or {}).get('pcb')
+        if not pcb or not Path(pcb).exists():
+            return None
+        return self.server.cached('octi_refilled', self.key, lambda: octiroute.Board(pcb))
 
     def show(self, uuids):
         """Highlight existing items until the next call (§4.2), saving the human's selection first."""
@@ -271,6 +284,8 @@ class Waymark:
                     if len(nets) > CHANGED_NETS:              # a big edit: the nets that changed most, and a count
                         changes['by_net'] = dict(nets[:CHANGED_NETS])
                         changes['more_nets'] = len(nets) - CHANGED_NETS
+                    if changes['by_net'] or changes['footprints_moved']:
+                        self.run.fill_stale = True
                     if changes['detached']:                   # report, don't refuse: the agent decides (§4.7)
                         det = changes['detached']
                         moved_note = (f"{sum(len(d['items']) for d in det)} tracks and vias no longer reach "

@@ -352,8 +352,11 @@ def test_no_save_anywhere():
     one place only (LiveBoard.refill_zones), reached through edit.refill: the refill_zones tool."""
     root = Path(__file__).parents[1] / 'waymark'
     src = '\n'.join(p.read_text() for p in root.rglob('*.py'))
-    for bad in ('.save(', 'save_as(', '.revert(', "'--save-board'," ):
+    for bad in ('.save(', 'save_as(', '.revert('):
         assert bad not in src, bad
+    # kicad-cli keeps the refilled board in one place only, and only for a copy that carries Waymark's marker
+    drc_src = (root / 'drc.py').read_text()
+    assert src.count('--save-board') == 1 and 'if is_scratch(pcb):\n        cmd.insert(-1, KEEP_REFILL)' in drc_src
     assert src.count('.refill_zones(block=True') == 1 and 'b.refill_zones(block=True' in (root / 'live.py').read_text()
     callers = [p.name for p in root.rglob('*.py') if 'live.refill_zones()' in p.read_text()]
     assert callers == ['edit.py']
@@ -419,7 +422,22 @@ def test_real_refill_drc_on_fixture(tmp_path):
     before = (tmp_path / f'{STEM}.kicad_pcb').read_bytes()
     res, secs = run_refill_drc(tmp_path / f'{STEM}.kicad_pcb', tmp_path / 'out' / 'drc.json')
     assert len(res['unconnected_items']) == 6 and secs < 60
-    assert (tmp_path / f'{STEM}.kicad_pcb').read_bytes() == before      # no --save-board
+    assert (tmp_path / f'{STEM}.kicad_pcb').read_bytes() == before      # not Waymark's copy: left as it was
+
+
+@pytest.mark.skipif(not Path(KICAD_CLI).exists(), reason='kicad-cli not installed')
+def test_real_refill_drc_keeps_the_fills_only_in_a_scratch_copy(tmp_path):
+    from waymark.live import materialize
+    proj, scratch = tmp_path / 'proj', tmp_path / 'scratch'
+    proj.mkdir()
+    for ext in ('.kicad_pcb', '.kicad_pro'):
+        shutil.copyfile(DATA / f'{STEM}{ext}', proj / f'{STEM}{ext}')
+    before = (proj / f'{STEM}.kicad_pcb').read_bytes()
+    files = materialize(before.decode(), proj / f'{STEM}.kicad_pcb', scratch)
+    res, _ = run_refill_drc(files['pcb'], scratch / 'drc.json')
+    assert len(res['unconnected_items']) == 6
+    assert (proj / f'{STEM}.kicad_pcb').read_bytes() == before          # the project's file is never written
+    assert BoardText(Path(files['pcb']).read_text()).by_uuid.keys() >= BoardText(before.decode()).by_uuid.keys()
 
 
 # ---------------------------------------------------------------------------- the MCP wiring, in-process

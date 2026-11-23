@@ -1,6 +1,6 @@
 # Waymark tool contract
 
-**Version 1.1** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: twelve tools that
+**Version 1.2** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: twelve tools that
 read, query, diagnose, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
 
 **Units.** mm, in KiCad board coordinates (y points down); angles in degrees. Coordinates to 1 nm (6 decimals).
@@ -91,6 +91,11 @@ board, starts a new record.
 | `capabilities` | `capabilities` (§3.8) | the same |
 | `routes` | `routes`: a line per committed route (`"r3 U1.3 -> C4.2 (GND; 4 items)"`) | `routes` [{`route_id`, `name`, `nets`, `items`}] |
 
+With `open`, when an open connection ends on a pour: `islands`, where the net's cut-off pieces are (§4.11). An open
+line calls such an end "a piece of the pour": KiCad reports the zone's anchor there, not the piece. `routes` lists
+routes that still have copper on the board, of `nets` when given. With `detail: "full"` each list holds at most 100
+entries and the DRC lists only problems naming one of `nets`.
+
 **Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (unknown net), `TIMEOUT` (the DRC took over 60 s).
 
 ### 2.2 `render`
@@ -107,7 +112,8 @@ pane; returned to the agent only when asked.
 | `image` | bool | false | true: the PNG comes back as image content, fitted to 1000 px |
 | `px_per_mm` | number | fits 1000 px (image) or 2000 px (pane only) | |
 
-**Returns:** `png_path`, `pane_updated`, `region`, `layers`, `overlay` (`last`, `plan` or `none`), `size_px`,
+**Returns:** `fill_stale` (the zone fills drawn are older than the copper: they are the live board's, and DRC
+judges a refilled copy; the title says so too, and `refill_zones` brings them up to date), `png_path`, `pane_updated`, `region`, `layers`, `overlay` (`last`, `plan` or `none`), `size_px`,
 `ratsnest` (open connections drawn dashed, from the last DRC of this board), `seconds`; with `image: true`, the
 PNG as image content.
 **Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (empty region, unknown layer, net or plan).
@@ -129,7 +135,7 @@ DRC on a temp copy with the copper added, compared with the board alone. Writes 
 on the copper; the envelope's `ok` only says the call worked); `problems` [problem] (clearance, edge, keepout,
 mask aperture, not 45°, acute corner, via); `warnings` [problem] (same-net overlap, hygiene, via in pad);
 `drc` {`ran`, `seconds`, `reused`, `new` [problem], `resolved` [problem], `closes` {net: n} (how many fewer
-open connections each net would have: a projection, so counts only, never names), `unconnected_after`,
+open connections each net would have: a projection, so counts only, never names), `landed` (§4.11), `unconnected_after`,
 `pour_islands`}; `open_problems_if_committed`; `open_problems_now`; `pour_islands`;
 `notes`; `fingerprint`; `pane_updated`, `png_path`.
 
@@ -234,7 +240,7 @@ connection or leg, in order (a leg's line starts `<entry>.<leg>`); counts `commi
 `not_tried`; `drc` {`runs`, `seconds`}; `open_problems` {`before`, `after`, `after_source` (`measured`, or
 `projected` when both DRCs were used and the committed copper differs from the last DRC's)}; `seconds`;
 `dry_run`; `verified` {`ok`, `mismatches`} (null when nothing was committed); `notes`; `pour_islands`;
-`pane_updated`, `png_path`; what the commits closed (§4.15): `closed`, `closes`, `closes_verified`; `route_ids`
+`pane_updated`, `png_path`; what the commits closed (§4.15): `closed`, `closes_verified`, and with `detail: "full"` `closes` (brief: named in the summary); `route_ids`
 (the committed routes, in order); `not_tried_estimate` (null, or {`connections`, `typical_s` (at this call's
 median pace), `at_most_s` (their budgets), `calls` (how many more calls of this budget)}); `detail`.
 
@@ -287,7 +293,8 @@ again on the new board before writing.
 | `items` [uuid] | Exactly those tracks and vias |
 | `region` {`x1`, `y1`, `x2`, `y2`, `layers`?, `nets` \| `all`} | Every track touching the rectangle and every via centred in it, of the nets given; `all: true` takes every net. One of `nets` / `all` is required (`BAD_INPUT` otherwise) |
 
-Also `dry_run` (bool): highlight what would go (until the next call) and list it, removing nothing.
+Also `dry_run` (bool): highlight what would go (until the next call) and count it by net, removing nothing; and
+`detail: "ids"`: also list the removed uuids (`removed.uuids`).
 
 **Behaviour**
 - A via this removal leaves with no track of its net is removed too, unless it joins a zone of its net
@@ -298,7 +305,7 @@ Also `dry_run` (bool): highlight what would go (until the next call) and list it
   - **a region or item list:** the unlocked items go, locked ones are kept and listed in `kept_locked`;
   - items of frozen nets are kept and listed in `kept_frozen`, whatever the target.
 
-**Returns:** `removed` {`tracks`, `vias`, `by_net` {net: {tracks, vias}}, `uuids`}, `kept_locked`, `kept_frozen`,
+**Returns:** `removed` {`tracks`, `vias`, `by_net` {net: {tracks, vias}}, `uuids` (with `detail: "ids"`)}, `kept_locked`, `kept_frozen`,
 `skipped`, `undo_message`, `dry_run`, `notes`, `open_problems` {`before`, `after`}.
 
 **Errors:** `EDITOR_BUSY` (removal needs a commit, `dry_run` the selection), `LOCKED` (`details.locked`
@@ -323,14 +330,14 @@ scripts. Read-only on the board. **Returns:** `files` {`pcb`, `pro`, `dru`}, `fi
 ### 2.10 `query`
 
 **Purpose.** What is where, for geometry questions (instead of parsing a snapshot): read-only, from the live
-board, exact shapes. Give exactly one of `near`, `region`, `part`.
+board, exact shapes. Give exactly one of `near`, `region`, `part`; or `nets` alone, for the whole board.
 
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
 | `near` | {`x`, `y`, `radius`} | radius 1 mm | Items whose copper comes within `radius` of the point, nearest first, each with `distance` (0 = on it) |
 | `region` | {`x1`, `y1`, `x2`, `y2`} | | Items touching the rectangle (parts: their origin inside it), by position |
 | `part` | string | | `REF`: the part (`footprint`), its pads in pad-number order, and the tracks and vias touching them |
-| `layers`, `nets` | [string] | all | Filters |
+| `layers`, `nets` | [string] | all | Filters. `"<no net>"` in `nets`: copper with no net |
 | `kinds` | [`pad` \| `track` \| `via` \| `zone` \| `footprint`] | all | |
 | `limit` | int | 100 | At most 1000; `truncated` when more |
 
@@ -370,7 +377,7 @@ than half covered by zones), `impact_connections_tried`}.
 | `bus_order` | `crossing_bus` | Open connections grouped by the part on one side and the part, or tight group of parts, on the other (far parts closer to each other than half their distance from this one; parts with a single net dropped when others have two or more); 3+ nets. Each side's pads are ordered across the bus (perpendicular to the line between the two sides' centres); pairs ordered differently are crossings. When every pad on one side has a pin function of one interchangeable family (GPIO*n*/GP*n*/IO*n*/P*Xn*; ESD channels D*n*±/CH*n*; ADC*n*/AIN*n*; a trailing `_<pad number>` ignored), the nets could be reassigned to remove every crossing: said, marked `needs_confirmation` | `nets`, `crossings`, `max_crossings`, `order_a`, `order_b`, `side_a`, `side_b`, `distance_mm`, `swappable_a`/`_b` {`family`, `functions`, `crossings_after_swap`, `needs_confirmation`} |
 | `escape` | `no_escape`, `one_escape`, `shared_escape` | For each open pad, a stub at the net's width from the pad's centre out past its copper (by 2 × (width + clearance), at least 0.6 mm) in each of the 8 octilinear directions, on its signal layers, checked exactly (pairwise clearances, edge, holes); then whether a via of the net's class fits at the stub's end. `shared_escape`: two open pads of different nets within 2.5 mm whose only way out is the same direction, where the corridor past their stubs is narrower than two tracks need | `free_directions`, `width`, `clearance`, `layers`, `blocked_by` [refs], `via_at_end` (`fits`, or {ref, gap, need}); `shared_escape`: `direction`, `corridor_mm`, `two_tracks_need_mm`; `swappable` / `swappable_with` when the pins look interchangeable |
 | `netclass_fit` | `pad_exit`, `gap`, `via` | Only nets wider than the narrowest class (width + 2 × clearance, then via). `pad_exit`: the net leaves one of its open pads one way or none at its class, more at the narrowest class. `gap`: on the straight line between an open connection's ends, the gaps between pairs of other pins it passes between (centres within 3 mm, on a signal layer): those its class can't pass but the narrowest class can (2 or more, or all of them). `via`: no class via fits at any exit, a narrowest-class via does | `net`, `class`, `class_from` (the pattern or assignment that gave the class), `width`, `clearance`, `exits`/`narrow_exits`; `gates_on_path`, `gates_too_narrow`, `example`, `gap_mm`, `needs_mm`, `narrow_needs_mm`; `via`, `narrow_via` |
-| `impact` | `cut`, `lengthened` | A coarse grid (0.5 mm) of the board's signal layers: a cell is taken by the copper of any net it lies within half the narrowest width plus its clearance of. For each open connection not of a plan net whose window (its ends' box grown by max(5 mm, 0.3 × its length)) meets the plan: the shortest path (8 directions, vias 1.5 mm) from its ends' exact escape stubs, before and with the plan's copper; a stub the plan comes too close to is closed. `cut`: a path before, none after (within the window); `lengthened`: more than 20 % and 2 mm longer | `net`, `before_mm`, `after_mm`, `ratio`, `window_mm`, `plan` |
+| `impact` | `cut`, `lengthened`, `pour_cut` | A coarse grid (0.5 mm) of the board's signal layers: a cell is taken by the copper of any net it lies within half the narrowest width plus its clearance of. For each open connection not of a plan net whose window (its ends' box grown by max(5 mm, 0.3 × its length)) meets the plan: the shortest path (8 directions, vias 1.5 mm) from its ends' exact escape stubs, before and with the plan's copper; a stub the plan comes too close to is closed. `cut`: a path before, none after (within the window); `lengthened`: more than 20 % and 2 mm longer. `pour_cut`: each fill that the plan's copper of another net crosses is cut by that copper grown by its clearance and 0.13 mm; pads of the pour's net left on a piece other than the largest are named (`high` when a pad has no other layer). An estimate, not a refill | `net`, `before_mm`, `after_mm`, `ratio`, `window_mm`, `plan`; `pour_cut`: `net`, `layer`, `piece_mm2`, `pads`, `plan` |
 
 **Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (impact without plan, an unknown check id, net or part, more
 than one scope).
@@ -407,6 +414,8 @@ Every key listed is always present: null, [], false or 0 when it has no value.
 - `"REF.PAD@x,y"`: one copy of a shared pad name.
 - `{x, y, layer?}`: a point on copper of the net. It takes the layers of the net's copper under it; a point with
   no copper of the net and no `layer` is an error.
+- `to: "copper"`: the nearest copper of the net not yet joined to `from`.
+- `to: "pour"`: one stitch into the net's main pour (§4.11).
 
 **Landmark** `{x, y, layer?, layers_after?}`
 - The route passes exactly through it.
@@ -613,7 +622,10 @@ by every connection of a call, §4.16), `net_topologies` (`steiner`, `chain`, `s
 
 ### 4.6 It never saves
 - No tool saves the user's file or writes into the project folder. DRC and checks run on temp copies in the
-  scratch directory; kicad-cli runs without `--save-board`.
+  scratch directory.
+- kicad-cli gets `--save-board` only for a copy that carries Waymark's marker file (`.waymark-scratch`, written
+  beside every temp copy): the refilled fills are kept in that copy, which is how pour pieces are located (§4.11).
+  Any other file is checked without it.
 - Saving is the human's job. Don't use another server's DRC that saves first (Konnect's `run_drc` with
   `sync_live_board` refills, saves the user's file and then checks).
 
@@ -659,9 +671,30 @@ relief, and a track from the pad into the fill counts as one; a pad the zone doe
 connected solidly, is never starved. So when no route keeps the pad's spokes, the fix is the zone's pad connection
 or the board's minimum spoke count, which are the human's: the hint says that, and the agent reports it.
 
+**The pieces of a pour.** The live board's fills are as old as the last fill in the editor; the DRC judges a refilled
+copy. Pieces are read from that copy: pads, tracks, vias and fills of the net joined where they overlap on a layer.
+The main piece has the most pads. `board_status` `islands` gives, for each net with an open pour connection:
+`{net, pieces, main, islands [{at [x, y] (a point inside the piece), layers, area_mm2, pads, vias, tracks,
+nearest_main {mm, at, layer}, stitch {x, y, layers} | null, text}], more}` (brief: the texts as lines). `stitch` is
+a spot where one via would sit wholly inside the island's fill on one layer and the main piece's on another: a
+candidate, still to be checked.
+
+**A stitch.** `to: "pour"` on a `route_batch` connection joins `from` (a pad, or a point on the net's copper) to the
+main piece by a short track and, when the main fill is on another layer, one via: the nearest spot within 8 mm
+where the fill is whole and the via fits. It ends as `to_copper` `{kind: "pour", x, y, layer}` and is checked and
+committed like any route. `ERROR` when the pad is already on the main piece, the net has no fill, or no spot is in
+reach (the message says how far the main piece is). Whole-net entries don't use it yet.
+
+**A fix that closes nothing.** When checked copper has vias of a net with an open pour connection and closes none
+of it, `check_copper`'s `drc.landed` says for each via which layers' fill it touches in the refilled check copy, how
+far the fill is on the others, and whether its piece is the main one or still an island; the summary carries the
+first two.
+
 ### 4.12 Geometry hygiene
 Copper the engine makes has no collinear consecutive segments, no segment shorter than the track width (unless
-needed to reach a pad), and ends at its first corner inside the pad. Copper the agent designs gets the same
+needed to reach a pad), and ends at its first corner inside the pad. An end that tees onto a track runs straight
+on to the trunk's centreline: a short last jog onto a trunk touches it at both ends, and KiCad then reports about
+half of such jogs as `track_dangling` although they connect. Copper the agent designs gets the same
 checks in `check_copper` as `hygiene_*` warnings; the server never changes it silently.
 
 ### 4.13 Konnect beside Waymark
@@ -765,3 +798,13 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
 - A `starved_thermal` problem has a `hint` (the pad, the zone, spokes against the minimum, where the fix is) and
   points `at` its pad; a `drc` refusal's `cause_text` carries it (§3.6, §4.11).
 - `changes.detached`: the copper a moved or removed part left behind (§4.7).
+
+**1.2** (from the second Konnect + Waymark board: ground, reply size, tees)
+- Pours: `board_status` `islands` locates cut-off pieces from the DRC's refilled copy; `to: "pour"` stitches a pad
+  to the main piece; `check_copper` `drc.landed` explains a stitch that closes nothing; `diagnose` `impact` gains
+  `pour_cut` (§4.11, §2.11). The refill DRC keeps its refilled board, in Waymark's own copies only (§4.6).
+- Smaller replies: `rip_up` lists uuids only with `detail: "ids"`; `route_batch` brief drops `closes`;
+  `board_status` full caps each list at 100 and filters DRC by `nets`.
+- `board_status` `routes` leaves out ripped-up routes and honours `nets`; `render` says when the fills it draws are
+  stale (`fill_stale`); `query` takes `nets` alone, and `"<no net>"`.
+- Engine: a route end that tees onto a track no longer leaves a short jog KiCad reports as `track_dangling` (§4.12).

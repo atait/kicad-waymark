@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from .drc import SCRATCH_MARK
 from .envelope import WaymarkError, busy
 
 BUSY_TRIES = 3
@@ -51,6 +52,7 @@ def materialize(text, real_board, dest_dir, project_dir=None, name=None, pro=Non
     dest_dir = Path(dest_dir)
     guard_write(dest_dir, project_dir if project_dir is not None else Path(real_board).parent)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    (dest_dir / SCRATCH_MARK).write_text('Waymark temp copies: the refill DRC may rewrite the board files here.\n')
     real = Path(real_board)
     pcb = dest_dir / (name or real.name)
     tmp = pcb.with_suffix('.kicad_pcb.tmp')

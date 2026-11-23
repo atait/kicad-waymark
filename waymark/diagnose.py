@@ -785,3 +785,54 @@ def impact(scope, coarse, plan_routes, space=None, esc=None, threshold=0.2, min_
              if cut else f'the plan lengthens {ends[0]} -> {ends[1]} ({conn["net"]}) from about {before:.0f} to '
              f'{aft:.0f} mm') + ': route that connection first, or move the planned copper (a landmark, another layer).'))
     return findings, round(time.perf_counter() - t0, 3), tried
+
+
+POUR_NECK = 0.13          # mm: half of KiCad's default minimum fill width; a gap narrower than this closes
+
+
+def pour_cut(board, plan_routes):
+    """Pads the plan would fence off from their pour (impact, kind `pour_cut`). `board` holds the fills to judge
+    (the refilled copy when there is one). Each fill the plan's copper of another net crosses is cut by that copper
+    grown by its clearance and POUR_NECK; pads of the pour's net left on a piece other than the largest are named.
+    An estimate from geometry, not a refill: the check and the commit still run the real one."""
+    from shapely.ops import unary_union
+    t0 = time.perf_counter()
+    by_layer = {}
+    for r in plan_routes:
+        for t in r['tracks']:
+            a, b = (t['x1'], t['y1']), (t['x2'], t['y2'])
+            g = (LineString([a, b]) if math.dist(a, b) > 0 else Point(a)).buffer(t['width'] / 2, 4)
+            by_layer.setdefault(t['layer'], []).append((g, r['net']))
+        for v in r['vias']:
+            for l in board.copper:
+                by_layer.setdefault(l, []).append((Point(v['x'], v['y']).buffer(v['size'] / 2, 8), r['net']))
+    names = ', '.join(sorted({r['name'] for r in plan_routes if r.get('name')}))[:200]
+    findings = []
+    for net, lay, poly in board.fills():
+        cutters = [g.buffer(board.net_clearance(n)[0] + POUR_NECK, 4) for g, n in by_layer.get(lay, [])
+                   if n != net and g.distance(poly) <= board.net_clearance(n)[0] + POUR_NECK]
+        if not cutters:
+            continue
+        rest = poly.difference(unary_union(cutters))
+        parts = [g for g in getattr(rest, 'geoms', [rest]) if g.geom_type == 'Polygon' and g.area > 0.01]
+        if len(parts) < 2:
+            continue
+        big = max(parts, key=lambda g: g.area)
+        pads = [it for it in board.items if it.kind == 'pad' and it.net == net and lay in it.layers and it.geom.intersects(poly)]
+        for part in parts:
+            lost = [it for it in pads if part is not big and it.geom.intersects(part) and not it.geom.intersects(big)]
+            if not lost:
+                continue
+            refs = sorted(board.pad_name(it) for it in lost)
+            only = [board.pad_name(it) for it in lost if len(it.layers) == 1]
+            c = part.representative_point()
+            findings.append(_finding(
+                'impact', 'pour_cut', 'high' if only else 'medium', [r.split('.')[0] for r in refs], refs[:12],
+                [(c.x, c.y)], {'net': net, 'layer': lay, 'piece_mm2': round(part.area, 2), 'pads': len(refs), 'plan': names},
+                'Waymark',
+                f"the plan cuts the {net} pour on {lay}: {', '.join(refs[:6])}{' …' if len(refs) > 6 else ''} would be left "
+                f"on a {part.area:.1f} mm² piece near ({c.x:.1f}, {c.y:.1f})"
+                + ('' if only else ' (their other layers may still join them)')
+                + ': move the planned copper, or add a stitch for them (to: "pour") in the same plan.'))
+    return findings, round(time.perf_counter() - t0, 3)
+

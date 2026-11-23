@@ -1064,3 +1064,42 @@ def test_e_an_npth_holds_copper_off_by_its_own_clearance(tmp_path):
     assert rt.seg_blocks('F.Cu', (5, 11.6), (15, 11.6))         # 1.1 mm from the hole's edge: too close
     assert not rt.seg_blocks('F.Cu', (5, 12.2), (15, 12.2))     # 1.6 mm
     assert rt.via_blocks((10, 12.0)) and not rt.via_blocks((10, 12.9))
+
+
+# ----------------------------------------------------------------------------- tees that KiCad calls dangling
+def _kicad_dangling(seg, others):
+    """KiCad's TestTrackEndpointDangling for one straight segment against other same-layer tracks
+    [((ax, ay), (bx, by), width)]: an end needs an item of its own; an item touching both ends counts for the end
+    nearer one of that item's own ends."""
+    from shapely.geometry import LineString, Point
+    (s, e, w) = seg
+    start = end = 0
+    for a, b, ow in others:
+        line = LineString([a, b])
+        hs, he = (line.distance(Point(q)) <= ow / 2 + w / 2 for q in (s, e))
+        if hs and he:
+            if min(math.dist(a, s), math.dist(b, s)) < min(math.dist(a, e), math.dist(b, e)):
+                start += 1
+            else:
+                end += 1
+        else:
+            start, end = start + hs, end + he
+    return not (start and end)
+
+
+def test_a_short_tee_segment_is_run_onto_the_trunk(tmp_path):
+    b = O.Board(str(make_board(tmp_path, [segment(2, 10, 18, 10, 'A')])))
+    rt = router(b, 'A')
+    # a leg coming down x = 5.9 that jogs 0.1 mm onto the trunk at (6, 10), away from the trunk's nearer end:
+    # trunk and neighbour both count for the jog's inner end, so KiCad reports its end on the trunk as dangling
+    pts = [(5.9, 4.0), (5.9, 9.9), (6.0, 10.0)]
+    trunk = ((2, 10), (18, 10), 0.2)
+    assert _kicad_dangling((pts[1], pts[2], 0.2), [trunk, (pts[0], pts[1], 0.2)])
+    for runs, flip in (([('F.Cu', pts)], False), ([('F.Cu', pts[::-1])], True)):
+        out = O.land_on_tracks(rt, b, 'A', runs, set(), None, None)
+        new = out[0][1][::-1] if flip else out[0][1]
+        assert new == [(5.9, 4.0), (5.9, 10.0)]              # straight on to the centreline, no jog
+        assert not _kicad_dangling((new[0], new[1], 0.2), [trunk, ((5.9, 3.0), (5.9, 4.0), 0.2)])   # + its far end's copper
+    # an end on a pad, or a last segment of full length, is left alone
+    far = [('F.Cu', [(6.0, 4.0), (8.0, 6.0), (8.0, 10.0)])]
+    assert O.land_on_tracks(rt, b, 'A', far, set(), None, None) == far

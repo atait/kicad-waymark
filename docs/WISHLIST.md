@@ -44,7 +44,8 @@ then builds the pick.
 ## Whole nets: what the first version leaves out
 
 Found while building and trying net entries (TOOLS.md §4.17) on helmut's GNDA:
-- **Drops into a plane.** A leg can't end on a zone fill, so a net with a pour (helmut's In1 GNDA island) can't
+- **Drops into a plane.** *Partly done (contract 1.2): a connection can end `to: "pour"` (one stitch); a
+  whole-net entry's legs still can't.* A leg can't end on a zone fill, so a net with a pour (helmut's In1 GNDA island) can't
   join a cluster to it by a via; the leg wanders over F.Cu/B.Cu to the nearest track instead (111 mm and 8 vias
   for the interlock cluster with all GNDA copper stripped). A leg type "a via into this net's pour, as near as
   legal" would replace those.
@@ -57,3 +58,12 @@ Found while building and trying net entries (TOOLS.md §4.17) on helmut's GNDA:
   with the finding as the reason.
 - **A tree held across CHOICE.** A CHOICE leg is reserved but no leg starts on its copper. Legs that would hang off
   it end on its pad instead, and the CHOICE's via-free side may make them longer than they need to be.
+
+## Buses and scripted copper
+
+From the second Konnect + Waymark board (24 bar-to-bar lanes, 16 blocked with landmarks, then built by script):
+- **A bus entry.** N nets, two pad rows, one corridor, order kept: the engine plans them as nested parallel tracks
+  rather than one connection at a time, each walling the next.
+- **Copper from a file.** `check_copper`, `commit_copper` and `route_batch` taking a `routes_file` (JSON in the
+  scratch directory) so scripted copper isn't pasted inline. Worth doing with the bus entry, not before.
+

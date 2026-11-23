@@ -27,6 +27,7 @@ class Run:
         self.baseline = None               # the first refill DRC (§4.3)
         self.start = self.best = self.now = None
         self.renders = 0
+        self.fill_stale = False            # copper changed since the last refill_zones: the drawn fills are old
         self.created = set()               # uuids of copper the server committed (solder_mask_bridge rule, §4.3)
         self.routes = {}                   # r<n> -> {nets, name, items [{uuid, kind, net, sig}], undo_message}
         self.checks = {}                   # c<n> -> {fp, key, drc, ok_copper, open_if, routes, call, source}

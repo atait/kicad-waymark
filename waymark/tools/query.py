@@ -43,6 +43,9 @@ def pad_out(p, idx):
             'size': p['size'], 'angle': p['angle'], 'shape': p['shape'], 'uuid': p['uuid']}
 
 
+NO_NET = '<no net>'
+
+
 def copper_out(d, route_of):
     if d['kind'] == 'via':
         out = {'kind': 'via', 'net': d['net'], 'x': _r(d['x']), 'y': _r(d['y']), 'size': d['size'], 'drill': d['drill']}
@@ -57,22 +60,27 @@ def query(ctx):
     p = ctx.params
     idx, octi, run = ctx.index(), ctx.octi(), ctx.run
     given = [k for k in ('near', 'region', 'part') if k in p]
+    if not given and p.get('nets'):                        # nets alone: the whole board
+        x1, y1, x2, y2 = octi.outline.bounds
+        p = dict(p, region={'x1': x1 - 1, 'y1': y1 - 1, 'x2': x2 + 1, 'y2': y2 + 1})
+        given = ['region']
     if len(given) != 1:
-        raise WaymarkError('BAD_INPUT', 'give exactly one of near {x, y, radius}, region {x1, y1, x2, y2} or part')
+        raise WaymarkError('BAD_INPUT', 'give exactly one of near {x, y, radius}, region {x1, y1, x2, y2} or part '
+                           '(or nets alone, for the whole board)')
     layers = set(p.get('layers') or idx.copper)
     bad = layers - set(idx.copper)
     if bad:
         raise WaymarkError('BAD_INPUT', f'not a copper layer of this board: {", ".join(sorted(bad))}')
     nets = set(p.get('nets') or [])
-    if nets - idx.nets:
-        raise WaymarkError('BAD_INPUT', f'unknown net(s): {", ".join(sorted(nets - idx.nets))}')
+    if nets - idx.nets - {NO_NET}:
+        raise WaymarkError('BAD_INPUT', f'unknown net(s): {", ".join(sorted(nets - idx.nets - {NO_NET}))}')
     kinds = set(p.get('kinds') or KINDS)
     limit = p.get('limit', LIMIT)
     geo = ctx.server.cached('query_geometry', ctx.key, lambda: Geometry(octi))
     route_of = {it['uuid']: rid for rid, r in run.routes.items() for it in r['items']}
 
     def wanted(net, lays):
-        return (not nets or net in nets) and bool(set(lays) & layers)
+        return (not nets or (net or NO_NET) in nets) and bool(set(lays) & layers)
     tracks = list(idx.tracks.values())
     vias = list(idx.vias.values())
     found = []                                            # (sort key, item)
@@ -193,7 +201,8 @@ TOOLS = [
                             'required': ['x1', 'y1', 'x2', 'y2'], 'additionalProperties': False},
                  'part': {'type': 'string', 'description': 'A reference, e.g. U6.'},
                  'layers': {'type': 'array', 'items': {'type': 'string'}},
-                 'nets': {'type': 'array', 'items': {'type': 'string'}},
+                 'nets': {'type': 'array', 'items': {'type': 'string'},
+                          'description': 'Only these nets; "<no net>" for copper with none. Alone: the whole board.'},
                  'kinds': {'type': 'array', 'items': {'type': 'string', 'enum': list(KINDS)}},
                  'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000, 'description': 'Default 100.'}}),
          query),

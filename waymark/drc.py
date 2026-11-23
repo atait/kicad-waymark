@@ -1,4 +1,5 @@
-"""The DRC runner: kicad-cli refill DRC on a temp copy, never --save-board (docs/TOOLS.md §2.0, §4.6).
+"""The DRC runner: kicad-cli refill DRC on a temp copy. The refilled board is kept only when that copy is
+Waymark's own (a scratch marker beside it), never the user's file (docs/TOOLS.md §2.0, §4.6).
 
 Also: the fingerprint cache, the baseline, matching of new violations (§4.3) and DRC violations as problem
 objects (§3.6).
@@ -42,15 +43,27 @@ def unescape(net):
     return net
 
 
+SCRATCH_MARK = '.waymark-scratch'      # written by live.materialize beside every temp copy
+KEEP_REFILL = '--save-board'           # kicad-cli: write the refilled board back to the file it checked
+
+
+def is_scratch(pcb):
+    """True when `pcb` is one of Waymark's temp copies: live.materialize left its marker in the folder."""
+    return (Path(pcb).parent / SCRATCH_MARK).is_file()
+
+
 def run_refill_drc(pcb, out_json, timeout=TIMEOUT_S):
-    """kicad-cli DRC with --refill-zones on `pcb` (a temp copy). Returns (parsed JSON, seconds)."""
+    """kicad-cli DRC with --refill-zones on `pcb` (a temp copy). Returns (parsed JSON, seconds). When the copy
+    is Waymark's own (is_scratch), kicad-cli writes the refilled fills back into it, so the pour's pieces can be
+    located (nets.pour_pieces); any other file is left byte for byte as it was."""
     out_json = Path(out_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)
     if out_json.exists():
         out_json.unlink()
     cmd = [KICAD_CLI, 'pcb', 'drc', '--format', 'json', '--severity-all', '--units', 'mm', '--refill-zones',
            '-o', str(out_json), str(pcb)]
-    assert '--save-board' not in cmd
+    if is_scratch(pcb):
+        cmd.insert(-1, KEEP_REFILL)
     t0 = time.perf_counter()
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -73,8 +86,8 @@ class DrcCache:
     def get(self, fp):
         return self._by_fp.get(fp)
 
-    def put(self, fp, result, call, seconds):
-        self._by_fp = {fp: {'result': result, 'call': call, 'seconds': seconds}}   # keep only the latest
+    def put(self, fp, result, call, seconds, pcb=None):
+        self._by_fp = {fp: {'result': result, 'call': call, 'seconds': seconds, 'pcb': pcb}}   # keep only the latest
 
 
 # ---------------------------------------------------------------------------- matching (§4.3)

@@ -2365,6 +2365,60 @@ def tidy(rt, runs, keep, start_pad, end_pad):
     return out
 
 
+def _tee_trunk(board, net, layer, e, p, w):
+    """The straight same-net track that point e lies on (mid-copper) and that p also touches, or None. Pads and
+    vias of the net at e mean the end is not a tee onto a track."""
+    pe, pp = Point(e), Point(p)
+    best = None
+    for it in board.items:
+        if it.net != net or layer not in it.layers or it.core is None:
+            continue
+        if it.kind in ('pad', 'via'):
+            if it.dist(pe) <= 0:
+                return None
+            continue
+        if it.kind != 'track' or it.core.geom_type != 'LineString' or len(it.core.coords) != 2:
+            continue
+        if it.core.distance(pe) <= 1e-4 and it.core.distance(pp) <= it.rad + w / 2 and (best is None or it.rad > best.rad):
+            best = it
+    return best
+
+
+def land_on_tracks(rt, board, net, runs, keep, start_pad, end_pad):
+    """A route end that tees onto a track through a segment so short that both its ends touch the trunk: KiCad
+    then counts the trunk for one end only, picked by which is nearer the trunk's own end, and about half of such
+    segments are reported as track_dangling though they connect. Run the segment before it straight on to the
+    trunk's centreline instead (same direction, so still octilinear), or, if that line never meets the trunk,
+    end where it already stands inside the trunk's copper."""
+    out = list(runs)
+    last = len(out) - 1
+    for k, pad, flip in ((last, end_pad, False), (0, start_pad, True)):
+        layer, pts = out[k]
+        seq = pts[::-1] if flip else pts
+        if pad is not None or len(seq) < 3 or seq[-2] in keep:
+            continue
+        e, p, n = seq[-1], seq[-2], seq[-3]
+        t = _tee_trunk(board, net, layer, e, p, rt.w)
+        if t is None:
+            continue
+        (ax, ay), (bx, by) = t.core.coords
+        ux, uy = p[0] - n[0], p[1] - n[1]
+        d = math.hypot(ux, uy)
+        ux, uy = ux / d, uy / d
+        den = ux * (by - ay) - uy * (bx - ax)
+        new = None
+        if abs(den) > 1e-9:                               # where n -> p, carried on, crosses the centreline
+            s_ = ((ax - p[0]) * (by - ay) - (ay - p[1]) * (bx - ax)) / den
+            q = (r4(p[0] + s_ * ux), r4(p[1] + s_ * uy))
+            if -d + rt.w < s_ <= 2 * (t.rad + rt.w) and t.core.distance(Point(q)) <= 1e-4:
+                new = seq[:-2] + [q]
+        if new is None and t.core.distance(Point(p)) <= t.rad - rt.w / 4:
+            new = seq[:-1]                                # p is well inside the trunk's copper already
+        if new is not None and _shape_ok(rt, layer, new, [len(new) - 2]):
+            out[k] = (layer, new[::-1] if flip else new)
+    return out
+
+
 def route_cost(rt, runs):
     """The router's own cost of a finished route: length x layer cost, turns, vias."""
     cost = 0.0
@@ -2796,6 +2850,9 @@ def _route_one(board, spec, defaults, args):
     tidied = tidy(rt, runs, keep, fa[2], ta[2])
     if runs_legal(rt, tidied):
         runs = tidied
+    landed = land_on_tracks(rt, board, net, runs, keep, fa[2], ta[2])
+    if landed != runs and runs_legal(rt, landed):
+        runs = landed
     tracks, vias = [], []
     for k, (layer, pl) in enumerate(runs):
         for i in range(len(pl) - 1):

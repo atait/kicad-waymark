@@ -72,6 +72,8 @@ def diagnose(ctx):
         seconds['impact_grid'] = round(time.perf_counter() - t, 3)
         f, seconds['impact'], tried = D.impact(scope, coarse, routes, space, esc)
         findings += f
+        f, seconds['pour_cut'] = D.pour_cut(ctx.refilled() or octi, routes)     # pads the plan fences off their pour
+        findings += f
     findings.sort(key=lambda f: (D.SEVERITY[f['severity']], CHECKS.index(f['check'])))
     counts = {}
     for f in findings:
@@ -95,7 +97,7 @@ TOOLS = [
     Tool('diagnose',
          'Read-only checks before routing, in seconds: bus_order (crossing buses, swappable pins), escape (pads '
          'with 0-1 ways out, neighbours sharing one), netclass_fit (class width vs the gaps it must pass), impact '
-         '(open connections a plan cuts or lengthens). Findings with evidence and who should act.',
+         '(open connections a plan cuts or lengthens, pads it fences off their pour). Findings with evidence and who should act.',
          schema({'board': BOARD,
                  'checks': {'type': 'array', 'items': {'type': 'string', 'enum': list(CHECKS)},
                             'description': 'Default: all but impact; impact with plan.'},
