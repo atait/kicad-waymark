@@ -6,7 +6,7 @@ from ..envelope import WaymarkError
 from . import BOARD, Result, Tool, schema
 from .read import measure
 
-CHECKS = ('bus_order', 'escape', 'netclass_fit', 'impact')
+CHECKS = ('bus_order', 'escape', 'netclass_fit', 'dead_copper', 'impact')
 LIMIT = 30
 NUM = {'type': 'number'}
 
@@ -65,6 +65,10 @@ def diagnose(ctx):
     if 'netclass_fit' in checks:
         f, seconds['netclass_fit'] = D.netclass_fit(scope, space, layers, escapes=esc)
         findings += f
+    if 'dead_copper' in checks:
+        f, seconds['dead_copper'] = D.dead_copper(ctx.refilled() or octi, nets=set(p['nets']) if 'nets' in p else None,
+                                                  parts=p.get('parts'), region=region, skip=ctx.frozen)
+        findings += f
     tried = 0
     if 'impact' in checks:
         t = time.perf_counter()
@@ -97,7 +101,8 @@ TOOLS = [
     Tool('diagnose',
          'Read-only checks before routing, in seconds: bus_order (crossing buses, swappable pins), escape (pads '
          'with 0-1 ways out, neighbours sharing one), netclass_fit (class width vs the gaps it must pass), impact '
-         '(open connections a plan cuts or lengthens, pads it fences off their pour). Findings with evidence and who should act.',
+         '(open connections a plan cuts or lengthens, pads it fences off their pour), dead_copper (tracks and vias that '
+         'lead to no pad or pour, e.g. after a footprint change). Findings with evidence and who should act.',
          schema({'board': BOARD,
                  'checks': {'type': 'array', 'items': {'type': 'string', 'enum': list(CHECKS)},
                             'description': 'Default: all but impact; impact with plan.'},

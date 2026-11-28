@@ -836,3 +836,50 @@ def pour_cut(board, plan_routes):
                 + ': move the planned copper, or add a stitch for them (to: "pour") in the same plan.'))
     return findings, round(time.perf_counter() - t0, 3)
 
+
+
+# ---------------------------------------------------------------------------- 6. dead_copper
+DEAD_ITEMS = 20       # uuids listed per finding
+
+
+def dead_copper(board, nets=None, parts=None, region=None, skip=()):
+    """Tracks and vias that lead nowhere (nets.dead_ends): what a footprint swap, a moved part or a half rip-up
+    leaves behind. `board` holds the fills to judge (the refilled copy when there is one). Scope: `nets`; `parts`
+    (dead copper within 1 mm of a pad of theirs); `region`. Nets in `skip` (frozen) are left out."""
+    from shapely.ops import unary_union
+
+    from .nets import dead_ends
+    t0 = time.perf_counter()
+    have = {it.net for it in board.items if it.kind in ('track', 'arc', 'via') and it.net}
+    rect = box(*region) if region else None
+    near = None
+    if parts is not None:
+        near = unary_union([it.geom for it in board.items if it.kind == 'pad' and it.label in set(parts)]).buffer(1.0)
+    findings = []
+    for net in sorted(have - set(skip)):
+        if nets is not None and net not in nets:
+            continue
+        for grp in dead_ends(board, net):
+            its = grp['items']
+            shape = unary_union([it.geom for it in its])
+            if (rect is not None and not shape.intersects(rect)) or (near is not None and not shape.intersects(near)):
+                continue
+            nt = sum(1 for it in its if it.kind != 'via')
+            nv = len(its) - nt
+            length = sum(it.core.length for it in its if it.kind != 'via' and it.core is not None)
+            x1, y1, x2, y2 = shape.bounds
+            pads = [h for h in grp['hangs_off'] if h not in ('track', 'via') and ' fill on ' not in h]
+            off = grp['hangs_off']
+            what = ', '.join(f'{n} {w}{"s" if n != 1 else ""}' for n, w in ((nt, 'track'), (nv, 'via')) if n)
+            c = shape.representative_point()
+            uuids = [it.uuid for it in its if it.uuid]
+            findings.append(_finding(
+                'dead_copper', 'dead_end' if off else 'floating', 'low', [h.split('.')[0] for h in pads], pads,
+                [(x1, y1), (x2, y2)],
+                {'net': net, 'tracks': nt, 'vias': nv, 'length_mm': round(length, 2), 'hangs_off': off,
+                 'items': uuids[:DEAD_ITEMS], 'more_items': max(0, len(uuids) - DEAD_ITEMS)},
+                'Waymark',
+                f"{net}: {what} ({length:.1f} mm) near ({c.x:.1f}, {c.y:.1f}) "
+                + (f"hang off {', '.join(off[:4])} and lead to no other pad or pour" if off else 'touch no pad or pour')
+                + ': rip_up(items) removes them (dry_run first); keep them if the dead end is meant (a stub, an antenna).'))
+    return findings, round(time.perf_counter() - t0, 3)

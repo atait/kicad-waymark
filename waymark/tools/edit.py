@@ -19,6 +19,7 @@ from ..copper import copper_key, insert_copper, matches, routes_from_params
 from ..drc import new_violations, problem as drc_problem, resolved_violations
 from ..envelope import WaymarkError
 from ..live import materialize
+from ..nets import cut as net_cut
 from . import BOARD, Result, Tool, schema
 from .read import measure
 
@@ -727,7 +728,9 @@ def rip_up(ctx):
     removed = {'tracks': nt, 'vias': nv, 'by_net': by_net}
     if p.get('detail') == 'ids':
         removed['uuids'] = cap([e['uuid'] for e in go], LIMITS['listed'])
-    fields = {'removed': removed,
+    octi, gone = ctx.octi(), {e['uuid'] for e in go}
+    cuts = [c for c in (net_cut(octi, n, gone) for n in sorted(by_net)) if c]
+    fields = {'removed': removed, 'disconnects': cuts,
               'kept_locked': cap(kept_locked, LIMITS['listed']), 'kept_frozen': cap(kept_frozen, LIMITS['listed']),
               'skipped': cap(skipped, LIMITS['listed']), 'undo_message': None, 'dry_run': bool(p.get('dry_run')),
               'notes': notes, 'open_problems': {'before': run.now, 'after': run.now}}
@@ -741,6 +744,8 @@ def rip_up(ctx):
     if skipped:
         kept += f'; skipped {len(skipped)} (gone or edited)'
     extra = ('; ' + '; '.join(notes)) if notes else ''
+    if cuts:
+        extra += '; disconnects ' + '; '.join(c['text'] for c in cuts[:4]) + (' …' if len(cuts) > 4 else '')
     nets = tuple(sorted(by_net))
     if p.get('dry_run'):
         if go:

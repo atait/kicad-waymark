@@ -126,6 +126,14 @@ update. Rip up what touches its pads first (`query` the part for the uuids, then
 the footprint to get past a refusal. After any Konnect move, the next reply's `changes.detached` lists the copper
 left behind, pad by pad: rip it up or route it again, then `board_status`.
 
+**Rework** (a footprint changed, parts moved, F8 after copper exists):
+- Run `diagnose(checks=["dead_copper"])` once the parts are in place. It lists tracks and vias that lead to no
+  pad or pour, with the uuids for `rip_up(items=…)`. Remove them before routing, or they become obstacles.
+- Dry-run every rip-up of copper you did not route. `disconnects` names the pads it would cut off; an empty list
+  means it was a stub.
+- Old copper is not fixed. When the last nets come out long or full of vias, rip up the whole affected area
+  (`region` + `nets`) and route the important nets first, instead of fitting new routes round what is left.
+
 ## Useful parameters
 
 - Endpoints: `REF.PAD@x,y` picks one copy of a duplicated pad number; `to: "copper"` ends on the nearest copper
@@ -135,7 +143,7 @@ left behind, pad by pad: rip it up or route it again, then `board_status`.
   `landmarks` (with `layer`, the via goes exactly there), `lanes` (soft corridors), `time_budget_s`.
 - `rip_up`: by `route_id`, by `items` (UUIDs, the precise tool), by `net` + `between` two pads (refused at branch
   points; the error names the junction), or by `region` with `nets` (or `all: true`). Replies count by net;
-  `detail: "ids"` lists the uuids. Dry-run a region rip right
+  `detail: "ids"` lists the uuids; `disconnects` says which pads a removal cuts off. Dry-run a region rip right
   before it: a preview from before a commit no longer applies.
 
 ## Rules

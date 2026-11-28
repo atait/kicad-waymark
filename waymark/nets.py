@@ -450,3 +450,147 @@ def islands(board, net, limit=12):
     out.sort(key=lambda e: (e['nearest_main'] or {}).get('mm', 0))
     return {'net': net, 'pieces': len(ps), 'main': piece_text(main, net), 'islands': out[:limit],
             'more': max(0, len(out) - limit)}
+
+
+# ---------------------------------------------------------------------------- a net as a graph: cuts and dead ends
+def net_graph(board, net, without=()):
+    """The net's pads, tracks and vias (less the uuids in `without`) and its zone fills (a zone not yet filled
+    stands in by its outline), joined where they overlap on a shared layer: (items, fills [(layer, polygon)], adj).
+    Node i is items[i], or fills[i - len(items)]."""
+    items = [it for it in board.items if it.net == net and it.kind in ('pad', 'track', 'arc', 'via')
+             and it.clr != 'hole' and it.uuid not in without]
+    fills = [(lay, poly) for n, lay, poly in board.fills() if n == net and not poly.is_empty]
+    fills += [(lay, outline) for _, lay, outline in unfilled(board, net)]
+    geoms = [it.geom for it in items] + [p for _, p in fills]
+    layers = [it.layers for it in items] + [{lay} for lay, _ in fills]
+    adj = [set() for _ in geoms]
+    if geoms:
+        tree = STRtree(geoms)
+        for i, g in enumerate(geoms):
+            for j in tree.query(g, predicate='intersects'):
+                j = int(j)
+                if j > i and layers[i] & layers[j]:
+                    adj[i].add(j)
+                    adj[j].add(i)
+    return items, fills, adj
+
+
+def _pad_groups(board, items, adj):
+    """The pads of each joined piece: [frozenset of pad names], pieces with no pad left out."""
+    seen, out = set(), []
+    for s in range(len(adj)):
+        if s in seen:
+            continue
+        seen.add(s)
+        comp, stack = [s], [s]
+        while stack:
+            for j in adj[stack.pop()]:
+                if j not in seen:
+                    seen.add(j)
+                    comp.append(j)
+                    stack.append(j)
+        pads = frozenset(board.pad_name(items[i]) for i in comp if i < len(items) and items[i].kind == 'pad')
+        if pads:
+            out.append(pads)
+    return out
+
+
+def cut(board, net, gone, limit=12):
+    """What removing the tracks and vias `gone` (uuids) does to the net's pads (rip_up, docs/TOOLS.md §2.7):
+    {net, pieces [before, after], cut_off [pad], more, text}, or None when the pads stay joined as they were. Of each
+    piece that splits, the part with the most pads is taken as staying; the pads of the other parts are cut off.
+    Fills are judged as the board holds them (a refill may change them)."""
+    before = _pad_groups(board, *net_graph(board, net)[::2])
+    after = _pad_groups(board, *net_graph(board, net, without=gone)[::2])
+    if len(after) == len(before):
+        return None
+    lost = []
+    for b in before:
+        parts = sorted((a for a in after if a <= b), key=lambda a: (-len(a), min(a)))
+        lost += [n for a in parts[1:] for n in a]
+    lost.sort()
+    text = (f"{net}: {len(before)} piece{'s' if len(before) != 1 else ''} becomes {len(after)}, cuts off "
+            + ', '.join(lost[:limit]) + (f' and {len(lost) - limit} more' if len(lost) > limit else ''))
+    return {'net': net, 'pieces': [len(before), len(after)], 'cut_off': lost[:limit],
+            'more': max(0, len(lost) - limit), 'text': text}
+
+
+def _blocks(adj, root):
+    """The biconnected components (node sets) of the part of a graph reachable from root (Tarjan, no recursion)."""
+    disc, low, t, out, edges = {root: 1}, {root: 1}, 1, [], []
+    stack = [(root, None, iter(adj[root]))]
+    while stack:
+        v, parent, it = stack[-1]
+        for w in it:
+            if w == parent:
+                continue
+            if w not in disc:
+                edges.append((v, w))
+                t += 1
+                disc[w] = low[w] = t
+                stack.append((w, v, iter(adj[w])))
+                break
+            if disc[w] < disc[v]:
+                edges.append((v, w))
+                low[v] = min(low[v], disc[w])
+        else:
+            stack.pop()
+            if stack:
+                u = stack[-1][0]
+                low[u] = min(low[u], low[v])
+                if low[v] >= disc[u]:
+                    comp = set()
+                    while True:
+                        e = edges.pop()
+                        comp.update(e)
+                        if e == (u, v):
+                            break
+                    out.append(comp)
+    return out
+
+
+def dead_ends(board, net):
+    """Tracks and vias of the net that lead nowhere (diagnose dead_copper, docs/TOOLS.md §4.11): copper that is on
+    no path between two of the net's pads or fills. A loop or a second tie between two pads is on such a path and is
+    kept; so is a via joining fills on two layers. Returns the dead copper in touching groups:
+    [{items [Item], hangs_off [name]}], where hangs_off names the live copper, pads or fill the group touches
+    (empty: it floats)."""
+    items, fills, adj = net_graph(board, net)
+    n = len(adj)
+    copper = [i for i in range(len(items)) if items[i].kind != 'pad']
+    if not copper:
+        return []
+    anchors = [i for i in range(n) if i >= len(items) or items[i].kind == 'pad']
+    # A node is live when a cycle runs through it and a hub joined to every pad and fill: its two hub edges are the
+    # two different pads or fills it lies between.
+    hub = n
+    g = [set(a) for a in adj] + [set(anchors)]
+    for a in anchors:
+        g[a].add(hub)
+    live = set()
+    for comp in _blocks(g, hub):
+        if hub in comp and len(comp) > 2:
+            live |= comp
+    dead = [i for i in copper if i not in live]
+    seen, out = set(), []
+
+    def name(j):
+        if j >= len(items):
+            return f'{net} fill on {fills[j - len(items)][0]}'
+        it = items[j]
+        return board.pad_name(it) if it.kind == 'pad' else 'via' if it.kind == 'via' else 'track'
+    deadset = set(dead)
+    for s in dead:
+        if s in seen:
+            continue
+        seen.add(s)
+        comp, stack = [s], [s]
+        while stack:
+            for j in adj[stack.pop()]:
+                if j in deadset and j not in seen:
+                    seen.add(j)
+                    comp.append(j)
+                    stack.append(j)
+        off = sorted({name(j) for i in comp for j in adj[i] if j not in deadset})
+        out.append({'items': [items[i] for i in comp], 'hangs_off': off})
+    return out

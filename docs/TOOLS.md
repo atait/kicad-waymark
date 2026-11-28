@@ -1,6 +1,6 @@
 # Waymark tool contract
 
-**Version 1.2** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: twelve tools that
+**Version 1.3** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: twelve tools that
 read, query, diagnose, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
 
 **Units.** mm, in KiCad board coordinates (y points down); angles in degrees. Coordinates to 1 nm (6 decimals).
@@ -296,6 +296,12 @@ again on the new board before writing.
 Also `dry_run` (bool): highlight what would go (until the next call) and count it by net, removing nothing; and
 `detail: "ids"`: also list the removed uuids (`removed.uuids`).
 
+**What it disconnects.** The dry run and the removal both say what the removal does to each net's pads:
+`disconnects` [{`net`, `pieces` [before, after], `cut_off` [pad] (12 at most, `more` counts the rest), `text`}],
+one entry per net whose pads end up in more pieces ("+5V: 1 piece becomes 2, cuts off C7.1"), and the summary
+repeats it. Of a piece that splits, the part with the most pads is taken as staying. Empty when the copper
+served nothing (a stub) or another path still joins the pads. Fills count as the board holds them.
+
 **Behaviour**
 - A via this removal leaves with no track of its net is removed too, unless it joins a zone of its net
   (stitching) or a kept locked track.
@@ -305,7 +311,7 @@ Also `dry_run` (bool): highlight what would go (until the next call) and count i
   - **a region or item list:** the unlocked items go, locked ones are kept and listed in `kept_locked`;
   - items of frozen nets are kept and listed in `kept_frozen`, whatever the target.
 
-**Returns:** `removed` {`tracks`, `vias`, `by_net` {net: {tracks, vias}}, `uuids` (with `detail: "ids"`)}, `kept_locked`, `kept_frozen`,
+**Returns:** `removed` {`tracks`, `vias`, `by_net` {net: {tracks, vias}}, `uuids` (with `detail: "ids"`)}, `disconnects`, `kept_locked`, `kept_frozen`,
 `skipped`, `undo_message`, `dry_run`, `notes`, `open_problems` {`before`, `after`}.
 
 **Errors:** `EDITOR_BUSY` (removal needs a commit, `dry_run` the selection), `LOCKED` (`details.locked`
@@ -336,7 +342,7 @@ board, exact shapes. Give exactly one of `near`, `region`, `part`; or `nets` alo
 |---|---|---|---|
 | `near` | {`x`, `y`, `radius`} | radius 1 mm | Items whose copper comes within `radius` of the point, nearest first, each with `distance` (0 = on it) |
 | `region` | {`x1`, `y1`, `x2`, `y2`} | | Items touching the rectangle (parts: their origin inside it), by position |
-| `part` | string | | `REF`: the part (`footprint`), its pads in pad-number order, and the tracks and vias touching them |
+| `part` | string \| [string] | | `REF`, or several: each part (`footprint`), its pads in pad-number order, and the tracks and vias touching them (copper joining two of the parts is listed once) |
 | `layers`, `nets` | [string] | all | Filters. `"<no net>"` in `nets`: copper with no net |
 | `kinds` | [`pad` \| `track` \| `via` \| `zone` \| `footprint`] | all | |
 | `limit` | int | 100 | At most 1000; `truncated` when more |
@@ -355,14 +361,15 @@ board, exact shapes. Give exactly one of `near`, `region`, `part`; or `nets` alo
 ### 2.11 `diagnose`
 
 **Purpose.** Cheap, read-only checks that predict the failures a search finds the slow way: a reversed bus, a pad
-with no way out, a net class too wide for the gaps it must use, a plan that walls in connections still open.
+with no way out, a net class too wide for the gaps it must use, a plan that walls in connections still open;
+and, for rework, the copper that no longer leads anywhere.
 Seconds on a large board; it never changes anything.
 
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
-| `checks` | [`bus_order` \| `escape` \| `netclass_fit` \| `impact`] | all but `impact`; with `plan`, all | |
+| `checks` | [`bus_order` \| `escape` \| `netclass_fit` \| `dead_copper` \| `impact`] | all but `impact`; with `plan`, all | |
 | `plan` | string \| [string] | none | For `impact`: check ids (`c<n>`, from `check_copper` or a dry run) or `"last"` |
-| `nets` \| `parts` \| `region` {`x1`, `y1`, `x2`, `y2`} | | all open connections | The scope: connections of these nets, with an end on these parts, or with an end in the rectangle. At most one |
+| `nets` \| `parts` \| `region` {`x1`, `y1`, `x2`, `y2`} | | all open connections | The scope: connections of these nets, with an end on these parts, or with an end in the rectangle. At most one. `dead_copper` looks at copper, not open connections: of these nets, within 1 mm of these parts' pads, or touching the rectangle |
 | `limit` | int | 30 | Findings listed, most severe first; `truncated` when more |
 
 **Returns:** `findings` [finding], `counts` {"check/kind": n}, `seconds` {per check, `setup`, `impact_grid`,
@@ -378,6 +385,7 @@ than half covered by zones), `impact_connections_tried`}.
 | `escape` | `no_escape`, `one_escape`, `shared_escape` | For each open pad, a stub at the net's width from the pad's centre out past its copper (by 2 × (width + clearance), at least 0.6 mm) in each of the 8 octilinear directions, on its signal layers, checked exactly (pairwise clearances, edge, holes); then whether a via of the net's class fits at the stub's end. `shared_escape`: two open pads of different nets within 2.5 mm whose only way out is the same direction, where the corridor past their stubs is narrower than two tracks need | `free_directions`, `width`, `clearance`, `layers`, `blocked_by` [refs], `via_at_end` (`fits`, or {ref, gap, need}); `shared_escape`: `direction`, `corridor_mm`, `two_tracks_need_mm`; `swappable` / `swappable_with` when the pins look interchangeable |
 | `netclass_fit` | `pad_exit`, `gap`, `via` | Only nets wider than the narrowest class (width + 2 × clearance, then via). `pad_exit`: the net leaves one of its open pads one way or none at its class, more at the narrowest class. `gap`: on the straight line between an open connection's ends, the gaps between pairs of other pins it passes between (centres within 3 mm, on a signal layer): those its class can't pass but the narrowest class can (2 or more, or all of them). `via`: no class via fits at any exit, a narrowest-class via does | `net`, `class`, `class_from` (the pattern or assignment that gave the class), `width`, `clearance`, `exits`/`narrow_exits`; `gates_on_path`, `gates_too_narrow`, `example`, `gap_mm`, `needs_mm`, `narrow_needs_mm`; `via`, `narrow_via` |
 | `impact` | `cut`, `lengthened`, `pour_cut` | A coarse grid (0.5 mm) of the board's signal layers: a cell is taken by the copper of any net it lies within half the narrowest width plus its clearance of. For each open connection not of a plan net whose window (its ends' box grown by max(5 mm, 0.3 × its length)) meets the plan: the shortest path (8 directions, vias 1.5 mm) from its ends' exact escape stubs, before and with the plan's copper; a stub the plan comes too close to is closed. `cut`: a path before, none after (within the window); `lengthened`: more than 20 % and 2 mm longer. `pour_cut`: each fill that the plan's copper of another net crosses is cut by that copper grown by its clearance and 0.13 mm; pads of the pour's net left on a piece other than the largest are named (`high` when a pad has no other layer). An estimate, not a refill | `net`, `before_mm`, `after_mm`, `ratio`, `window_mm`, `plan`; `pour_cut`: `net`, `layer`, `piece_mm2`, `pads`, `plan` |
+| `dead_copper` | `dead_end`, `floating` | Each net's pads, tracks, vias and fills (the DRC's refilled copy when there is one; a zone not yet filled by its outline) joined where they overlap on a shared layer. A track or via is dead when it is on no path between two of the net's pads or fills: what a footprint change, a moved part or a partial rip-up leaves. A loop, a second tie between two pads and a via joining fills on two layers are on such a path and are not listed. Touching dead items are one finding, always `low`; `floating` touches nothing live. Frozen nets are left out | `net`, `tracks`, `vias`, `length_mm`, `hangs_off` [pad \| `track` \| `via` \| fill], `items` [uuid] (20 at most, for `rip_up items`), `more_items` |
 
 **Errors:** `WRONG_BOARD`, `NO_BOARD`, `BAD_INPUT` (impact without plan, an unknown check id, net or part, more
 than one scope).
@@ -808,3 +816,8 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
 - `board_status` `routes` leaves out ripped-up routes and honours `nets`; `render` says when the fills it draws are
   stale (`fill_stale`); `query` takes `nets` alone, and `"<no net>"`.
 - Engine: a route end that tees onto a track no longer leaves a short jog KiCad reports as `track_dangling` (§4.12).
+
+**1.3** (from the control box rework; additions only)
+- `rip_up` says what it disconnects, in the dry run and the removal: `disconnects` (§2.7).
+- `diagnose` check `dead_copper`: tracks and vias that lead to no pad or pour (§2.11). On by default.
+- `query` `part` takes a list.

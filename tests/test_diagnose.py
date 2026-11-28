@@ -59,7 +59,7 @@ def test_bus_order_names_interchangeable_pins_needing_confirmation():
 # ---------------------------------------------------------------------------- on the fixture board
 def test_diagnose_reports_escapes_and_timings(server):
     env, _ = call(server, 'diagnose')
-    assert env['ok'] and env['checks'] == ['bus_order', 'escape', 'netclass_fit']
+    assert env['ok'] and env['checks'] == ['bus_order', 'escape', 'netclass_fit', 'dead_copper']
     assert env['scope']['connections'] == 6 and env['scope']['layers'] == ['F.Cu', 'B.Cu']
     assert set(env['seconds']) >= {'bus_order', 'escape', 'netclass_fit', 'total'}
     _check_shape(env)

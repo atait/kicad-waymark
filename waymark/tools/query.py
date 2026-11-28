@@ -85,27 +85,30 @@ def query(ctx):
     vias = list(idx.vias.values())
     found = []                                            # (sort key, item)
     if 'part' in p:
-        ref = p['part']
-        fps = [f for f in idx.footprints.values() if f['ref'] == ref]
-        if not fps:
-            raise WaymarkError('BAD_INPUT', f'no part {ref!r} on the board')
-        f = fps[0]
-        if 'footprint' in kinds:
-            found.append(((0, 0), {'kind': 'footprint', 'ref': ref, 'x': f['at'][0], 'y': f['at'][1], 'angle': f['at'][2],
-                                   'side': f['side'], 'locked': f['locked'], 'uuid': f['uuid'],
-                                   'pads': sum(1 for q in idx.pads if q['footprint'] == ref)}))
-        pads = [q for q in idx.pads if q['footprint'] == ref]
-        for q in sorted(pads, key=lambda q: _natural(q['number'])):
-            if 'pad' in kinds and wanted(q['net'], q['layers']):
-                found.append(((1, len(found)), pad_out(q, idx)))
-        shapes = [(geo.pad(q), set(q['layers']), q['net']) for q in pads]
-        for d in tracks + vias:
-            lays = [d['layer']] if d['kind'] != 'via' else d['layers']
-            if d['kind'] in kinds or (d['kind'] == 'arc' and 'track' in kinds):
-                if wanted(d['net'], lays) and any(n == d['net'] and s & set(lays) and _geom(d, geo).intersects(g)
-                                                  for g, s, n in shapes):
-                    found.append(((2, len(found)), copper_out(d, route_of)))
-        where = f'part {ref}'
+        refs = list(dict.fromkeys([p['part']] if isinstance(p['part'], str) else p['part']))
+        missing = [r for r in refs if not any(f['ref'] == r for f in idx.footprints.values())]
+        if missing or not refs:
+            raise WaymarkError('BAD_INPUT', f'no part {", ".join(map(repr, missing)) or "given"} on the board')
+        listed = set()                                    # copper joining two of the parts is listed once
+        for ref in refs:
+            f = next(f for f in idx.footprints.values() if f['ref'] == ref)
+            pads = [q for q in idx.pads if q['footprint'] == ref]
+            if 'footprint' in kinds:
+                found.append(((0, len(found)), {'kind': 'footprint', 'ref': ref, 'x': f['at'][0], 'y': f['at'][1],
+                                                'angle': f['at'][2], 'side': f['side'], 'locked': f['locked'],
+                                                'uuid': f['uuid'], 'pads': len(pads)}))
+            for q in sorted(pads, key=lambda q: _natural(q['number'])):
+                if 'pad' in kinds and wanted(q['net'], q['layers']):
+                    found.append(((1, len(found)), pad_out(q, idx)))
+            shapes = [(geo.pad(q), set(q['layers']), q['net']) for q in pads]
+            for d in tracks + vias:
+                lays = [d['layer']] if d['kind'] != 'via' else d['layers']
+                if d['uuid'] not in listed and (d['kind'] in kinds or (d['kind'] == 'arc' and 'track' in kinds)):
+                    if wanted(d['net'], lays) and any(n == d['net'] and s & set(lays) and _geom(d, geo).intersects(g)
+                                                      for g, s, n in shapes):
+                        listed.add(d['uuid'])
+                        found.append(((2, len(found)), copper_out(d, route_of)))
+        where = f'part {refs[0]}' if len(refs) == 1 else f'parts {", ".join(refs)}'
     else:
         if 'near' in p:
             n = p['near']
@@ -199,7 +202,8 @@ TOOLS = [
                           'additionalProperties': False},
                  'region': {'type': 'object', 'properties': {'x1': NUM, 'y1': NUM, 'x2': NUM, 'y2': NUM},
                             'required': ['x1', 'y1', 'x2', 'y2'], 'additionalProperties': False},
-                 'part': {'type': 'string', 'description': 'A reference, e.g. U6.'},
+                 'part': {'type': ['string', 'array'], 'items': {'type': 'string'},
+                          'description': 'A reference, e.g. U6, or a list of them.'},
                  'layers': {'type': 'array', 'items': {'type': 'string'}},
                  'nets': {'type': 'array', 'items': {'type': 'string'},
                           'description': 'Only these nets; "<no net>" for copper with none. Alone: the whole board.'},
