@@ -346,7 +346,7 @@ def test_b5_blocked_by_an_earlier_route_of_the_batch_says_planned(tmp_path):
 
 
 def test_b5_vias_tried_near_an_unreachable_target(tmp_path):
-    """FFC-ride TP3/TP5 in the old bench: an F.Cu-only pad walled on F.Cu, no via fits nearby, and the
+    """From a real board: an F.Cu-only pad walled on F.Cu, no via fits nearby, and the
     refusal had an empty blocker list."""
     b = O.Board(str(make_board(tmp_path, [
         footprint('P1', 3, 10, [pad('1', 'thru_hole', 'circle', 0, 0, 1.6, 1.6, 'A', layers='"*.Cu"')]),
@@ -522,7 +522,7 @@ def test_b8_collinear_segments_merge_but_waypoints_stay(tmp_path):
 
 
 def test_b8_no_segment_shorter_than_the_track_width(tmp_path):
-    """Pilot 2 F9: a 0.02 mm stub (FFC TP9) and a 0.1 mm jog (LSHM-breakout), merged by hand."""
+    """A 0.02 mm stub and a 0.1 mm jog, as real boards had them, merged by hand."""
     b, rt = _empty(tmp_path)
     runs = O.tidy(rt, [('F.Cu', [(1, 1), (5, 1), (5.05, 1.05), (5.05, 5)])], set(), None, None)
     pts = runs[0][1]
@@ -555,7 +555,7 @@ def _t(x1, y1, x2, y2, layer='F.Cu'):
 
 
 def test_b9_check_warns_on_same_net_overlap(tmp_path, capsys):
-    """Pilot 2 F17: FFC's J1->J2 and J2->TP routes overlapped on F.Cu and check said nothing."""
+    """Two routes of one plan overlapped on F.Cu and check said nothing."""
     board = make_board(tmp_path, [])
     rc, out = _check(tmp_path, board, [{'net': 'A', 'name': 'one', 'tracks': [_t(2, 2, 8, 2)], 'vias': []},
                                        {'net': 'A', 'name': 'two', 'tracks': [_t(5, 2, 12, 2), _t(12, 2, 12, 8)], 'vias': []}],
@@ -600,7 +600,7 @@ def _refusals(tmp_path):
 
 
 def test_every_refusal_has_every_key(tmp_path):
-    """The third LSHM run: summary() crashed with KeyError 'closest' on a target_illegal refusal."""
+    """summary() once crashed with KeyError 'closest' on a target_illegal refusal."""
     for d in 'abcdef':
         (tmp_path / d).mkdir()
     rs = _refusals(tmp_path)

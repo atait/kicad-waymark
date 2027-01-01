@@ -1,24 +1,24 @@
 """Unit tests of route_batch (contract §2.5) on saved board strings (FakeLive, no KiCad). The fixture board is
-konnect-multivibraror L2 (6 open connections); the D7 cases use a copy of LSHM-breakout-v4 L1 from the
-stripped corpus (read only), skipped if it isn't there."""
-import gzip
+konnect-multivibraror L2 (6 open connections); the CHOICE cases use a small made-up board."""
 import json
-import shutil
+import uuid
 from pathlib import Path
 
 import pytest
+from shapely.geometry import LineString, Point
+from shapely.ops import unary_union
 
 from waymark.boardtext import BoardText
 from waymark.server import Waymark
 from waymark.tools.edit import BLOCKER_KEYS, REFUSAL_KEYS
 
 from conftest import FakeDrc, FakeLive
+from test_octiroute import footprint, make_board, pad
 from test_server import call
 
 ROUTE_KEYS = ['connection', 'choice', 'name', 'net', 'from', 'to', 'from_pad', 'to_pad', 'status', 'error', 'width', 'via',
               'layers', 'landmarks', 'lanes', 'tracks', 'vias', 'segments', 'via_count', 'length_mm', 'cost', 'problems',
               'refusal', 'via_free', 'drc', 'committed', 'route_id', 'undo_message', 'created', 'search', 'seconds']
-LSHM = Path(__file__).resolve().parent / 'data' / 'lshm-breakout-L1'      # a benchmark board, its copper partly stripped
 
 
 def opens(server):
@@ -206,67 +206,77 @@ def test_route_batch_call_budget_leaves_the_rest_not_tried(server, monkeypatch):
     assert 'call budget' in env['connections'][1]['error']
 
 
-# ---------------------------------------------------------------------------- D7 on LSHM-breakout-v4 L1
+# ---------------------------------------------------------------------------- CHOICE (§4.4), on a made-up board
+def pads(ref, x, y, net):
+    return footprint(ref, x, y, [pad(1, 'smd', 'rect', 0, 0, 1, 1, net, extra=f'(uuid "{uuid.uuid4()}")')])
+
+
 @pytest.fixture
-def lshm(tmp_path):
-    proj = tmp_path / 'lshm'
-    proj.mkdir()
-    b = proj / 'LSHM-breakout-v4.kicad_pcb'
-    b.write_bytes(gzip.decompress((LSHM / 'LSHM-breakout-v4.kicad_pcb.gz').read_bytes()))
-    shutil.copyfile(LSHM / 'LSHM-breakout-v4.kicad_pro', proj / 'LSHM-breakout-v4.kicad_pro')
-    drc = json.loads(gzip.decompress((LSHM / 'drc_refill.json.gz').read_bytes()))
-    c = Waymark(live=FakeLive(b, b.read_text()), run_root=tmp_path / 'runs', drc_runner=FakeDrc(drc), frozen=[],
-                sleep=lambda s: None)
+def walls(tmp_path, drc_result):
+    """A 12 x 18 board, small so the searches end well inside their time. WALL, once routed, is a track on F.Cu from
+    the top edge down to y = 9: LINK must cross it with two vias or go round its end. BAR, once routed, spans the width."""
+    items = [pads('W1', 6, 1, 'WALL'), pads('W2', 6, 9, 'WALL'), pads('L1', 3, 3, 'LINK'), pads('L2', 9, 3, 'LINK'),
+             pads('D1', 7.6, 1, 'LATE'), pads('D2', 7.6, 7, 'LATE'), pads('B1', 1, 14, 'BAR'), pads('B2', 11, 14, 'BAR'),
+             pads('C1', 3, 12, 'CROSS'), pads('C2', 3, 16, 'CROSS')]
+    (tmp_path / 'proj').mkdir()
+    b = make_board(tmp_path / 'proj', items, size=(12, 18), name='walls')
+    c = Waymark(live=FakeLive(b, b.read_text()), run_root=tmp_path / 'runs', frozen=[], sleep=lambda s: None,
+                drc_runner=FakeDrc(dict(drc_result, violations=[], unconnected_items=[])))
     c.board = str(b.resolve())
     return c
 
 
-PIN20 = {'from': 'J5.39', 'to': 'J1.20'}
-PIN19 = {'from': 'J5.37', 'to': 'J1.19'}      # its neighbour: routed first, it leaves PIN20 a via or a 142 mm detour
+WALL = {'from': 'W1.1', 'to': 'W2.1'}
+LINK = {'from': 'L1.1', 'to': 'L2.1'}      # straight across until WALL is there
 
 
-def test_d7_held_as_choice_then_chosen_with_commit_copper(lshm):
-    alone, _ = call(lshm, 'route_batch', connections=[PIN20], dry_run=True)
+def test_choice_held_then_chosen_with_commit_copper(walls):
+    alone, _ = call(walls, 'route_batch', connections=[LINK], dry_run=True)
     assert alone['connections'][0]['via_count'] == 0 and alone['connections'][0]['choice'] is None
-    env, _ = call(lshm, 'route_batch', connections=[PIN19, PIN20])
+    env, _ = call(walls, 'route_batch', connections=[WALL, LINK])
     r = env['connections'][1]
     check_route_keys(r)
-    assert env['connections'][0]['committed'] and len(lshm.live.commits) == 1
+    assert env['connections'][0]['committed'] and len(walls.live.commits) == 1
     assert r['status'] == 'CHOICE' and r['choice'] == 'held' and not r['committed']
-    assert r['via_count'] == 1 and r['length_mm'] == pytest.approx(8.792)     # 8.783 on the per-route grids
+    assert r['via_count'] == 2 and r['length_mm'] < 8
     vf = r['via_free']
-    assert vf['status'] == 'found, not used' and vf['length_mm'] == pytest.approx(141.874) and vf['route']['tracks']
-    assert vf['pours_cut'] and 'CHOICE J5.39 -> J1.20 (via-free 141.874 mm vs 8.792 mm with 1 via)' in env['summary']
-    env2, _ = call(lshm, 'commit_copper', net=r['net'], tracks=r['tracks'], vias=r['vias'])   # the agent picks the default
+    assert vf['status'] == 'found, not used' and 14 < vf['length_mm'] < 25 and vf['route']['tracks']
+    assert (f"CHOICE L1.1 -> L2.1 (via-free {vf['length_mm']} mm vs {r['length_mm']} mm with 2 vias)") in env['summary']
+    env2, _ = call(walls, 'commit_copper', net=r['net'], tracks=r['tracks'], vias=r['vias'])   # the agent picks the default
     assert env2['status'] == 'COMMITTED'
 
 
-def test_d7_past_max_holds_the_default_commits_and_the_alternative_is_reported(lshm):
-    env, _ = call(lshm, 'route_batch', connections=[PIN19, PIN20], max_holds=0)
+def test_choice_past_max_holds_the_default_commits_and_the_alternative_is_reported(walls):
+    env, _ = call(walls, 'route_batch', connections=[WALL, LINK], max_holds=0)
     r = env['connections'][1]
     assert r['status'] == 'REACHED' and r['choice'] == 'default_committed_at_cap' and r['committed']
     assert r['via_free']['route']['tracks'] and 'past max_holds' in env['summary'] and env['choices_past_cap'] == 1
 
 
-def test_d7_use_default_authorises_it(lshm):
-    env, _ = call(lshm, 'route_batch', connections=[PIN19, PIN20], on_choice='use_default', dry_run=True)
+def test_choice_use_default_authorises_it(walls):
+    env, _ = call(walls, 'route_batch', connections=[WALL, LINK], on_choice='use_default', dry_run=True)
     r = env['connections'][1]
     assert r['status'] == 'REACHED' and r['choice'] == 'default_authorised' and r['via_free']['length_mm']
 
 
-def test_d7_holds_stay_a_single_line_of_plans(lshm):
-    """The bench order on LSHM-breakout L1 (§2.5 example): the held default's copper is reserved, later connections
-    are planned once around it, and J5.31 -> J1.16 is refused by order, naming the route to rip up."""
-    conns = [{'from': u, 'to': v} for u, v in (('J1.14', 'J2.27'), ('J5.27', 'J1.14'), ('J1.16', 'J2.31'),
-                                              ('J5.31', 'J1.16'), ('J1.19', 'J2.37'), ('J5.37', 'J1.19'),
-                                              ('J1.20', 'J2.39'), ('J5.39', 'J1.20'))]
-    env, _ = call(lshm, 'route_batch', connections=conns)
-    st = [r['status'] for r in env['connections']]
-    assert st == ['REACHED', 'REACHED', 'REACHED', 'BLOCKED', 'REACHED', 'REACHED', 'REACHED', 'CHOICE']
-    blocked = env['connections'][3]['refusal']
+def test_choice_held_copper_is_reserved_and_order_refusals_name_the_route(walls):
+    """Later connections are planned once, around the held default's copper; one that an earlier route of the call
+    walls in is refused by order, naming the route to rip up."""
+    conns = [WALL, LINK, {'from': 'D1.1', 'to': 'D2.1'}, {'from': 'B1.1', 'to': 'B2.1'},
+             {'from': 'C1.1', 'to': 'C2.1', 'layers': ['F.Cu']}]
+    env, _ = call(walls, 'route_batch', connections=conns)
+    held, late = env['connections'][1:3]
+    assert [r['status'] for r in env['connections']] == ['REACHED', 'CHOICE', 'REACHED', 'REACHED', 'BLOCKED']
+    line = {k: unary_union([LineString([(s['x1'], s['y1']), (s['x2'], s['y2'])]) for s in r['tracks'] if s['layer'] == k])
+            for r, k in ((held, 'F.Cu'), (held, 'B.Cu'))}
+    for s in late['tracks']:
+        assert LineString([(s['x1'], s['y1']), (s['x2'], s['y2'])]).distance(line[s['layer']]) > 0.39   # two half widths + 0.2
+        assert all(Point(v['x'], v['y']).distance(LineString([(s['x1'], s['y1']), (s['x2'], s['y2'])])) > 0.59
+                   for v in held['vias'])                     # the straight path would pass 0.5 from a via
+    blocked = env['connections'][4]['refusal']
     assert blocked['cause'] == 'order' and blocked['blockers'][0]['planned']
-    assert blocked['blockers'][0]['route'] == 'J5.27 -> J1.14' and 'rip up r2' in blocked['cause_text']
-    assert env['committed'] == 6 and len(lshm.live.commits) == 6
+    assert blocked['blockers'][0]['route'] == 'B1.1 -> B2.1' and 'rip up r3' in blocked['cause_text']
+    assert env['committed'] == 3 and len(walls.live.commits) == 3
 
 
 # ---------------------------------------------------------------------------- detail brief and check ids

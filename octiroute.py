@@ -143,7 +143,7 @@ VALIDATION
   * 2026-10-12 (tools/test_octiroute.py): exact round shapes and the 100 nm tolerance against a 150 nm
     violation the old polygons passed; pairwise clearance (MAXEVAL's coil nets); duplicate pad names;
     pinned waypoints; refusals; via-free attempts; on the corpus, the 8 legs octiroute used to miss
-    (FFC-ride, LSHM-breakout) route on the original's layers with its via count, KiCad DRC clean.
+    route on the original's layers with its via count, KiCad DRC clean.
 """
 __version__ = '2.1'                    # plan schema 2; 2.1: board-wide shared grids
 
@@ -537,7 +537,7 @@ class Board:
                 lay = lay[1] if lay else None
                 if lay in MASK_LAYERS:
                     # An opening in the solder mask exposes the copper under it; a track of another net
-                    # crossing it is a solder_mask_bridge (the third LSHM run's logo frame). An obstacle
+                    # crossing it is a solder_mask_bridge (a logo's frame did this once). An obstacle
                     # for copper on the matching outer layer, whatever the net.
                     area, _ = shape_geoms(g, lambda x, y: (x, y))
                     if area is not None and not area.is_empty:
@@ -2501,8 +2501,8 @@ ROUTE_KEYS = {'schema_version': SCHEMA_VERSION, 'name': None, 'net': None, 'from
               'model': None, 'konnect_calls': [], 'lanes': []}
 
 
-# One refusal schema (contract 3.4): every refusal has exactly these keys, whatever its reason. The third
-# LSHM run crashed summary() on a target_illegal refusal that had no 'closest'.
+# One refusal schema (contract 3.4): every refusal has exactly these keys, whatever its reason. One run
+# crashed summary() on a target_illegal refusal that had no 'closest'.
 REFUSAL_KEYS = {'reason': None, 'leg': None, 'illegal_target': None, 'closest': None, 'enclosed': None,
                 'blockers': [], 'vias_tried': [], 'vias_legal_nearby': None, 'allowed': None, 'timed_out': False,
                 'budget_s': None, 'expanded': None, 'expansion_cap_hit': False, 'note': None}
@@ -3364,8 +3364,8 @@ def main(argv=None):
         return 0
 
     if a.cmd == 'check':
-        # Problems are data, not an exit code: JSON on stdout, exit 0 whenever the check itself ran (the third
-        # LSHM run's pipelines read check's old exit 1 as a grep failure). A broken input is exit 2.
+        # Problems are data, not an exit code: JSON on stdout, exit 0 whenever the check itself ran (a
+        # pipeline once read check's old exit 1 as a grep failure). A broken input is exit 2.
         try:
             board = Board(a.board)
             plan = json.load(open(a.plan))
