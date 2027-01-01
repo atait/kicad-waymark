@@ -245,6 +245,7 @@ class Waymark:
         board = changes = None
         changed = False
         try:
+            self.live.start_call()
             note = self.clear_own_highlight()
             if tool is None:
                 raise WaymarkError('BAD_INPUT', f'unknown tool {name!r}; tools: {", ".join(self.tools)}')

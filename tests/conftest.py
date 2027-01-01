@@ -23,6 +23,9 @@ class FakeLive:
         self.live_classes = None           # netclasses(): KiCad's live netclasses, None = this KiCad can't say
         self.connectivity = True           # connected(): False = this KiCad can't say
 
+    def start_call(self):
+        pass
+
     def netclasses(self):
         return self.live_classes
 

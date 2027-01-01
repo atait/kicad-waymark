@@ -551,7 +551,7 @@ by every connection of a call, §4.16), `net_topologies` (`steiner`, `chain`, `s
 | Code | When |
 |---|---|
 | `BAD_INPUT` | Malformed or unknown parameter, unknown pad, layer or net, wrong selector count |
-| `WRONG_BOARD` | `board` isn't the document open in the PCB editor |
+| `WRONG_BOARD` | `board` isn't the document open in the PCB editor, or the human switched boards during the call (checked before every write) |
 | `NO_BOARD` | KiCad not reachable, the API off, no board open, or the open board's files not visible on this machine (§4.18) |
 | `EDITOR_BUSY` | A write or selection change met AS_BUSY after the bounded retry (§4.1). `retry_after_s: 5` |
 | `UNKNOWN_ROUTE` | No such `route_id` |
@@ -834,5 +834,7 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
 - `query` `part` takes a list.
 
 **1.4** (KiCad on another computer)
+- Switching boards in KiCad during a call stops it with `WRONG_BOARD` before the next write, also when the other
+  board has the same file name. The message names what the call had already committed.
 - `WAYMARK_PATH_MAP` translates KiCad's folders to this machine's (§4.18).
 - A board whose files aren't visible here is refused with `NO_BOARD`, no longer read without its rules.

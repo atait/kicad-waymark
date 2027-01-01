@@ -92,5 +92,12 @@ The agent's machine needs no SSH key to your computer, and no port is opened on 
 
 ## Speed
 
-Each call makes several round trips. With 110 ms between the machines, `board_status` took about 1 s more than
-locally, and routing and committing one connection on a small board took under 5 s.
+Every request to KiCad crosses the network, and a call makes several. With a 120 ms round trip and a small board:
+
+| Call | KiCad on the same machine | Through the tunnel |
+|---|---|---|
+| `board_status` | 0.8 s | 1.5 s |
+| `route_batch`, one connection | 2.0 s | 3.4 s |
+| `route_batch`, six connections in one call | 1.7 s | 6.5 s |
+
+So ask for several connections at once. Each still gets an undo step of its own.

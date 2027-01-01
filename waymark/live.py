@@ -100,7 +100,11 @@ def materialize(text, real_board, dest_dir, project_dir=None, name=None, pro=Non
 
 
 class LiveBoard:
-    """The board open in KiCad's PCB editor. One instance per server; reconnects when KiCad restarts."""
+    """The board open in KiCad's PCB editor. One instance per server; reconnects when KiCad restarts.
+
+    Each request is a round trip, over 100 ms through an SSH tunnel, so a tool call asks which board is open once
+    (start_call) and uses that answer for its reads. Every write asks again first, and raises WRONG_BOARD when the
+    human has switched boards: KiCad itself compares only the file name, not the folder."""
 
     def __init__(self, socket_path=None, timeout_ms=5000):
         self.socket_path = socket_path or os.environ.get('KICAD_API_SOCKET') or None
@@ -108,45 +112,77 @@ class LiveBoard:
         self.client_name = f'waymark-{os.getpid()}'
         self._kicad = None
         self._info, self._info_for = None, None
+        self._text = None
+        self.start_call()
 
     # -------------------------------------------------------------- connection
-    def _board(self):
+    def start_call(self):
+        """Forget what the last tool call knew: which board is open, and its nets."""
+        self._pinned = self._doc = self._nets = None
+
+    def _drop(self):
+        """The connection or the board is gone: connect again at the next request."""
+        self._kicad = self._pinned = self._nets = None
+
+    def _pin(self, board):
+        doc = (board.document.project.path, board.document.board_filename)
+        if self._doc not in (None, doc):
+            self._pinned = None
+            was, now = (str(Path(*d)) for d in (self._doc, doc))
+            raise WaymarkError('WRONG_BOARD', f'KiCad switched from {was} to {now} during this call; nothing more was '
+                               'written: stop and ask the human', details={'open_board': now, 'asked': was})
+        self._pinned, self._doc = board, doc
+        return board
+
+    def _board(self, fresh=False):
+        """The open board: this call's, or (fresh) asked again and compared with it."""
         from kipy import KiCad
         from kipy.errors import ApiError, ApiStatusCode
+        if self._pinned is not None and not fresh:
+            return self._pinned
         for attempt in (0, 1):
             try:
                 if self._kicad is None:
                     self._kicad = KiCad(socket_path=self.socket_path, timeout_ms=self.timeout_ms,
                                         client_name=self.client_name) if self.socket_path else \
                         KiCad(timeout_ms=self.timeout_ms, client_name=self.client_name)
-                return self._kicad.get_board()
+                return self._pin(self._kicad.get_board())
             except ApiError as e:
                 if e.code == ApiStatusCode.AS_BUSY:
                     raise AsBusy()
-                self._kicad = None
+                self._drop()
                 if attempt:
                     raise WaymarkError('NO_BOARD', 'KiCad has no board open in the PCB editor '
                                      f'({_msg(e)}); open the board in KiCad', details={'kicad': _msg(e)})
             except WaymarkError:
                 raise
             except Exception as e:  # connection refused, timeout, socket gone
-                self._kicad = None
+                self._drop()
                 if attempt:
                     raise WaymarkError('NO_BOARD', f'KiCad is not reachable ({type(e).__name__}); start KiCad, open '
                                      'the board in the PCB editor, and enable the API (Preferences > Plugins)',
                                      details={'kicad': f'{type(e).__name__}: {e}'})
         raise AssertionError('unreachable')
 
-    def _call(self, fn):
-        """Run fn(board), turning AS_BUSY into AsBusy and other API errors into NO_BOARD."""
+    def _call(self, fn, write=False):
+        """Run fn(board), turning AS_BUSY into AsBusy and other API errors into NO_BOARD. A write first makes sure
+        that the call's board is still the open one. A read that finds the connection gone reconnects once."""
         from kipy.errors import ApiError, ApiStatusCode
-        b = self._board()
+        from kipy.errors import ConnectionError as Gone
+        known = self._pinned is not None
+        b = self._board(fresh=write)
         try:
-            return fn(b)
+            try:
+                return fn(b)
+            except Gone:
+                self._drop()
+                if write or not known:
+                    raise
+                return fn(self._board())
         except ApiError as e:
             if e.code == ApiStatusCode.AS_BUSY:
                 raise AsBusy()
-            self._kicad = None
+            self._drop()
             raise WaymarkError('NO_BOARD', f'KiCad refused the request: {_msg(e)}', details={'kicad': _msg(e)})
 
     # -------------------------------------------------------------- reads (work in every editor state)
@@ -178,7 +214,16 @@ class LiveBoard:
         return self._call(f)
 
     def get_string(self):
-        return self._call(lambda b: b.get_as_string())
+        text = self._call(lambda b: b.get_as_string())
+        if text != self._text:                        # edited: its nets may be others now
+            self._text, self._nets = text, None
+        return text
+
+    def _nets_of(self, b):
+        """{name: net} of the open board, asked once per call and again after an edit."""
+        if self._nets is None:
+            self._nets = {n.name: n for n in b.get_nets()}
+        return self._nets
 
     def netclasses(self):
         """{net: {name, track_width, clearance, via_diameter, via_drill}} (mm; None where the class sets
@@ -188,7 +233,7 @@ class LiveBoard:
             return None if v is None else round(v / 1e6, 6)
 
         def f(b):
-            nets = [n for n in b.get_nets() if n.name]
+            nets = [n for name, n in self._nets_of(b).items() if name]
             out = {}
             for name, nc in b.get_netclass_for_nets(nets).items():
                 out[name] = {'name': nc.name, 'track_width': mm(nc.track_width), 'clearance': mm(nc.clearance),
@@ -205,8 +250,8 @@ class LiveBoard:
         from kipy.errors import ApiError
         from kipy.proto.common.types import KIID
         try:
-            b = self._board()
-            return {i.id.value for i in b.get_connected_items(KIID(value=uuid)) if hasattr(i, 'id')} | {uuid}
+            found = self._call(lambda b: b.get_connected_items(KIID(value=uuid)))
+            return {i.id.value for i in found if hasattr(i, 'id')} | {uuid}
         except (ApiError, AsBusy, AttributeError, WaymarkError):
             return None
 
@@ -256,7 +301,7 @@ class LiveBoard:
             return int(round(v * 1e6))
 
         def work(b):
-            nets = {n.name: n for n in b.get_nets()}
+            nets = self._nets_of(b)
             missing = sorted({x['net'] for x in tracks + vias} - set(nets))
             if missing:
                 raise WaymarkError('BAD_INPUT', f'KiCad has no net {", ".join(missing)}')
@@ -274,18 +319,19 @@ class LiveBoard:
                 items.append(via)
             made = b.create_items(items)
             return [{'kind': 'via' if type(m).__name__ == 'Via' else 'track', 'uuid': m.id.value} for m in made]
-        return busy_retry(lambda: self._call(lambda b: self._in_commit(b, work, message)))
+        return busy_retry(lambda: self._call(lambda b: self._in_commit(b, work, message), write=True))
 
     def refill_zones(self, timeout_s=60.0):
         """Refill every zone of the live board (KiCad's own Fill All Zones: one undo step, which KiCad names
         "Fill Zone(s)"). AS_BUSY while a tool or dialog is active: the bounded retry, then EDITOR_BUSY."""
-        return busy_retry(lambda: self._call(lambda b: b.refill_zones(block=True, max_poll_seconds=timeout_s)))
+        return busy_retry(lambda: self._call(lambda b: b.refill_zones(block=True, max_poll_seconds=timeout_s), write=True))
 
     def remove(self, uuids, message):
         """Delete these tracks and vias by uuid in ONE commit."""
         from kipy.proto.common.types import KIID
         ids = [KIID(value=u) for u in uuids]
-        return busy_retry(lambda: self._call(lambda b: self._in_commit(b, lambda bb: bb.remove_items_by_id(ids), message)))
+        return busy_retry(lambda: self._call(lambda b: self._in_commit(b, lambda bb: bb.remove_items_by_id(ids), message),
+                                             write=True))
 
 
 def _msg(e):

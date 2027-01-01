@@ -148,6 +148,21 @@ def test_route_batch_drc_error_blocks_that_route_and_reruns_once(server, drc_res
     check_route_keys(led)
 
 
+def test_route_batch_says_what_it_committed_when_the_board_is_switched(server):
+    from waymark.envelope import WaymarkError
+    todo, real, n = opens(server), server.live.create_copper, []
+
+    def create(tracks, vias, message):
+        if n:
+            raise WaymarkError('WRONG_BOARD', 'KiCad switched boards')
+        n.append(message)
+        return real(tracks, vias, message)
+    server.live.create_copper = create
+    env, _ = call(server, 'route_batch', connections=todo)
+    assert env['error']['code'] == 'WRONG_BOARD' and len(server.live.commits) == 1
+    assert n[0] in env['error']['message']
+
+
 def test_route_batch_rechecks_when_the_human_edits_while_it_plans(server, drc_result):
     """§2.5 step 4: a track the human draws across a planned route during the batch's DRC blocks that route."""
     fake = FakeDrc(drc_result)

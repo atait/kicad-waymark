@@ -810,6 +810,9 @@ def route_batch(ctx):
                 run.fill_stale = True
             except WaymarkError as e:
                 if e.code != 'EDITOR_BUSY':
+                    if committed:                          # say what is on the board: this error is the whole reply
+                        e.message += ('. Committed before that in this call: '
+                                      + '; '.join(results[j]['undo_message'] for j in committed))
                     raise
                 busy = e
                 break
