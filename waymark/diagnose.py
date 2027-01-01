@@ -1,5 +1,5 @@
 """The checks behind the `diagnose` tool (docs/TOOLS.md §2.11): read-only, milliseconds to seconds, before any
-search. Each one predicts a kind of failure the helmut_mainboard routing found the hard way.
+search. Each one predicts a kind of failure routing a 428-connection board found the hard way.
 
 - bus_order: open connections that join one part to another part (or to a tight group of parts), 3+ nets: the
   order of their pads across the gap on each side; inversions are crossings. Pins whose functions look

@@ -1,4 +1,4 @@
-"""query (Part C): what copper and pads are where, read-only."""
+"""query: what copper and pads are where, read-only."""
 from test_server import call
 from test_edit import LED_A
 

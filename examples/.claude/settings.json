@@ -4,6 +4,8 @@
     "allow": [
       "mcp__waymark__board_status",
       "mcp__waymark__render",
+      "mcp__waymark__query",
+      "mcp__waymark__diagnose",
       "mcp__waymark__get_selection",
       "mcp__waymark__highlight",
       "mcp__waymark__snapshot_to_disk",

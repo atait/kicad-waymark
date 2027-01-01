@@ -1,6 +1,6 @@
 # Waymark wishlist
 
-Features considered while building `diagnose` (TOOLS.md §2.11) from the helmut_mainboard routing journal, and left
+Features considered while building `diagnose` (TOOLS.md §2.11) from routing a 428-connection board, and left
 for later. Each would extend a check that exists now rather than add a tool.
 
 ## Congestion and channel capacity
@@ -30,9 +30,9 @@ The journal's biggest wins were part moves and rotations. Cheap hints:
 - **Part orientation.** For each part with open connections, the rotation (0/90/180/270) that minimises its
   connections' crossings and total straight length, with the gain.
 - **2-pad rotation.** A 2-pad part rotated 180° swaps its pads for free; report each one whose rotation removes a
-  crossing or opens an escape (R57 on helmut).
+  crossing or opens an escape.
 - **Passives packed against a pin row.** Flag parts within a route's clearance of a fine-pitch row whose pins still
-  have open connections that must leave through them (U5's SPI pins on helmut).
+  have open connections that must leave through them.
 
 ## Topology suggestions per net
 
@@ -43,9 +43,9 @@ then builds the pick.
 
 ## Whole nets: what the first version leaves out
 
-Found while building and trying net entries (TOOLS.md §4.17) on helmut's GNDA:
+Found while building and trying net entries (TOOLS.md §4.17) on that board's analog ground:
 - **Drops into a plane.** *Partly done (contract 1.2): a connection can end `to: "pour"` (one stitch); a
-  whole-net entry's legs still can't.* A leg can't end on a zone fill, so a net with a pour (helmut's In1 GNDA island) can't
+  whole-net entry's legs still can't.* A leg can't end on a zone fill, so a net with a pour (an inner-layer ground island) can't
   join a cluster to it by a via; the leg wanders over F.Cu/B.Cu to the nearest track instead (111 mm and 8 vias
   for the interlock cluster with all GNDA copper stripped). A leg type "a via into this net's pour, as near as
   legal" would replace those.

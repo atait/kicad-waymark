@@ -1,4 +1,4 @@
-"""Trust (Part A of the helmut_mainboard improvements): a commit's `closes` comes from KiCad after the commit, net
+"""Trust: a commit's `closes` comes from KiCad after the commit, net
 classes follow the project file and KiCad's live Board Setup, and a region rip-up names its nets."""
 import copy
 import json

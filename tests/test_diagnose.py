@@ -1,4 +1,4 @@
-"""diagnose (Part D): read-only checks before routing."""
+"""diagnose: read-only checks before routing."""
 import json
 from types import SimpleNamespace
 

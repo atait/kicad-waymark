@@ -7,7 +7,8 @@ the board or writes into the project folder (§4.6).
 
 Settings (environment): WAYMARK_RUN_ROOT (scratch directory; default ~/.cache/waymark/runs),
 WAYMARK_FROZEN_NETS (comma-separated nets no tool may route, commit or rip up), WAYMARK_NODE_BUDGET (engine
-budget in grid nodes instead of wall time, for repeatable plans), WAYMARK_KICAD_CLI, KICAD_API_SOCKET.
+budget in grid nodes instead of wall time, for repeatable plans), WAYMARK_PATH_MAP (KiCad on another computer: its
+folders = this machine's), WAYMARK_KICAD_CLI, KICAD_API_SOCKET.
 
 The agent's instructions are sent at connection time as the MCP server instructions (instructions.md).
 """
@@ -26,7 +27,7 @@ from . import __version__
 from .boardtext import BoardText, fingerprint
 from .drc import DrcCache, run_refill_drc
 from .envelope import Capped, WaymarkError, envelope
-from .live import LiveBoard, guard_write, materialize
+from .live import LiveBoard, check_visible, guard_write, materialize, to_local
 from .project import rules_state
 from .render import write_pane_html
 from .run import Run, empty_progress
@@ -261,7 +262,8 @@ class Waymark:
             if line != self._announced:      # say which KiCad this is, on every (re)connection
                 self._announced = line
                 print(f'[waymark] {line}; board {board}', file=sys.stderr, flush=True)
-            if want.resolve() != open_board:
+            check_visible(open_board)        # before WRONG_BOARD: an unmapped path would look like another board
+            if to_local(want).resolve() != open_board:
                 raise WaymarkError('WRONG_BOARD', f'KiCad has {open_board} open, not {want}; stop and ask the human',
                                    details={'open_board': str(open_board), 'asked': str(want)})
             text = self.live.get_string()

@@ -1,6 +1,6 @@
 # Waymark tool contract
 
-**Version 1.3** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: twelve tools that
+**Version 1.4** (`contract` in every reply). The agent-facing contract of the MCP server `waymark`: twelve tools that
 read, query, diagnose, route, check, commit and rip up copper on the board open in KiCad's PCB editor, on stock KiCad 10.0.x.
 
 **Units.** mm, in KiCad board coordinates (y points down); angles in degrees. Coordinates to 1 nm (6 decimals).
@@ -552,7 +552,7 @@ by every connection of a call, §4.16), `net_topologies` (`steiner`, `chain`, `s
 |---|---|
 | `BAD_INPUT` | Malformed or unknown parameter, unknown pad, layer or net, wrong selector count |
 | `WRONG_BOARD` | `board` isn't the document open in the PCB editor |
-| `NO_BOARD` | KiCad not reachable, the API off, or no board open |
+| `NO_BOARD` | KiCad not reachable, the API off, no board open, or the open board's files not visible on this machine (§4.18) |
 | `EDITOR_BUSY` | A write or selection change met AS_BUSY after the bounded retry (§4.1). `retry_after_s: 5` |
 | `UNKNOWN_ROUTE` | No such `route_id` |
 | `FROZEN` | Routing or committing on a frozen net |
@@ -762,6 +762,16 @@ CHOICE, check, DRC share and undo step.
 Legs are never started on or ended at a fill (a refill may move it). Commit a dry run's legs together: one leg
 may tee into another's copper.
 
+### 4.18 KiCad on another computer
+Waymark needs two things from KiCad's machine: its API socket (`KICAD_API_SOCKET`, forwarded over SSH) and the
+project folder, at whatever path it has here. KiCad names the board by its own path, so `WAYMARK_PATH_MAP` says which
+folder here is which folder there, for example `/Volumes/devbox=/home/me`. Whole folder names are matched and the
+longest match wins. `board` may be given either way; replies use the path on this machine. Setup: [REMOTE.md](REMOTE.md).
+
+When neither the open board's `.kicad_pcb` nor its `.kicad_pro` can be seen here, every tool refuses with `NO_BOARD`
+(`details.open_board` is the path KiCad gave, after the map). Going on would plan and check with default net classes
+and no board minimums.
+
 ---
 
 ## 5. Settings
@@ -774,6 +784,7 @@ Environment variables of the server process (set them in `.mcp.json` `env`):
 | `WAYMARK_FROZEN_NETS` | none | Comma-separated nets no tool may route, commit or rip up |
 | `WAYMARK_KICAD_CLI` | `kicad-cli` on PATH, else the KiCad app's | kicad-cli for the refill DRC |
 | `WAYMARK_NODE_BUDGET` | unset (wall time) | Engine budget in grid nodes per 10 s of `time_budget_s`: repeatable plans on any machine |
+| `WAYMARK_PATH_MAP` | none | KiCad on another computer: `/folder/there=/folder/here`, comma-separated (§4.18) |
 | `KICAD_API_SOCKET` | KiCad's default | e.g. `ipc:///tmp/kicad/api-<pid>.sock` when several KiCads run |
 
 KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
@@ -782,7 +793,7 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
 
 ## 6. Changes
 
-**1.1** (from the helmut_mainboard routing journal)
+**1.1** (from routing a 428-connection board)
 - `closes` comes from KiCad after the commit, never from the plan (§4.15); `check_copper`'s `drc.closes` is a
   projected count per net; route results carry `joined`.
 - Net classes and rules are re-read on every call, including KiCad's unsaved Board Setup (§4.14).
@@ -796,13 +807,13 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
 - New tool `query` (§2.10).
 - New tool `diagnose` (§2.11): bus_order, escape, netclass_fit, impact.
 - Engine (octiroute 2.1): board-wide search grids shared across a call (§4.16), about 6x (L1) to 19x (L2) faster (median)
-  per connection; via minimums and NPTH local clearances enforced (§4.9).
+  per connection on the engine's benchmark boards; via minimums and NPTH local clearances enforced (§4.9).
 - `route_batch` keeps the whole call (planning, DRC, commits) under `time_budget_s`, now 110 s by default, starts
   a connection only if its budget fits, and estimates what the `NOT_TRIED` rest need.
 - `route_batch` takes whole nets: `{net, topology}` with `steiner`, `chain`, `star` or `trunk` (§4.17); route
   results gain `leg` and `tee`. octiroute's several-targets endpoint (`A;B;…`) may mix pads and points.
 
-**1.1, later** (from the larry-coupon routing feedback; additions only)
+**1.1, later** (from routing a test coupon; additions only)
 - A `starved_thermal` problem has a `hint` (the pad, the zone, spokes against the minimum, where the fix is) and
   points `at` its pad; a `drc` refusal's `cause_text` carries it (§3.6, §4.11).
 - `changes.detached`: the copper a moved or removed part left behind (§4.7).
@@ -817,7 +828,11 @@ KiCad's API must be on (Preferences > Plugins > Enable KiCad API).
   stale (`fill_stale`); `query` takes `nets` alone, and `"<no net>"`.
 - Engine: a route end that tees onto a track no longer leaves a short jog KiCad reports as `track_dangling` (§4.12).
 
-**1.3** (from the control box rework; additions only)
+**1.3** (from reworking a routed board; additions only)
 - `rip_up` says what it disconnects, in the dry run and the removal: `disconnects` (§2.7).
 - `diagnose` check `dead_copper`: tracks and vias that lead to no pad or pour (§2.11). On by default.
 - `query` `part` takes a list.
+
+**1.4** (KiCad on another computer)
+- `WAYMARK_PATH_MAP` translates KiCad's folders to this machine's (§4.18).
+- A board whose files aren't visible here is refused with `NO_BOARD`, no longer read without its rules.

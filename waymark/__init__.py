@@ -2,4 +2,4 @@
 with octiroute as its engine and checker. docs/TOOLS.md is the tool contract."""
 
 __version__ = '0.1.0'
-CONTRACT = '1.3'
+CONTRACT = '1.4'

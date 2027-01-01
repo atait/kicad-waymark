@@ -18,7 +18,7 @@ from test_server import call
 ROUTE_KEYS = ['connection', 'choice', 'name', 'net', 'from', 'to', 'from_pad', 'to_pad', 'status', 'error', 'width', 'via',
               'layers', 'landmarks', 'lanes', 'tracks', 'vias', 'segments', 'via_count', 'length_mm', 'cost', 'problems',
               'refusal', 'via_free', 'drc', 'committed', 'route_id', 'undo_message', 'created', 'search', 'seconds']
-LSHM = Path(__file__).resolve().parent / 'data' / 'lshm-breakout-L1'      # a stripped real board, L1
+LSHM = Path(__file__).resolve().parent / 'data' / 'lshm-breakout-L1'      # a benchmark board, its copper partly stripped
 
 
 def opens(server):

@@ -936,7 +936,7 @@ def test_a6_gate_run_routes_have_no_short_segments(tmp_path, case, conns):
         assert reaches_pad or math.hypot(t['x2'] - t['x1'], t['y2'] - t['y1']) >= t['width'] - 1e-9, t
 
 
-# ----------------------------------------------------------------------------- Part E: board-wide grids
+# ----------------------------------------------------------------------------- board-wide grids
 def _reference_free(rt):
     """The search grid as Router.build_grid drew it before the grids were shared: per route, the other nets'
     items grouped by required clearance, unioned and grown, on the shared grid's nodes."""
@@ -1037,7 +1037,7 @@ def _min_hole_pro(min_hole=0.3):
 
 def test_e_a_via_under_the_board_minimum_hole_is_never_placed(tmp_path):
     """The Default class's via drill (0.2) is under the board's minimum hole (0.3): the route goes without vias,
-    and says so; a route that needs a via is refused, with the same reason. (PiPlexer56 L2: DRC
+    and says so; a route that needs a via is refused, with the same reason. (Found on a real board: DRC
     drill_out_of_range on such vias was a FALSE-OK.)"""
     wall = [segment(10, 0, 10, 20, 'X')]                # F.Cu wall between the pads; B.Cu is free
     items = [footprint('R1', 5, 10, [pad(1, 'smd', 'rect', 0, 0, 1, 1, 'A')]),
@@ -1055,7 +1055,7 @@ def test_e_a_via_under_the_board_minimum_hole_is_never_placed(tmp_path):
 
 def test_e_an_npth_holds_copper_off_by_its_own_clearance(tmp_path):
     """An NPTH with a local clearance (1.5) keeps tracks and vias that far from its hole, not just the board's hole
-    clearance (PiPlexer56 L2: DRC hole_clearance "pad clearance 1.5240 mm" was a FALSE-OK)."""
+    clearance (found on a real board: DRC hole_clearance "pad clearance 1.5240 mm" was a FALSE-OK)."""
     items = [footprint('H1', 10, 10, [pad('', 'np_thru_hole', 'circle', 0, 0, 1.0, 1.0, '', '"*.Cu"',
                                           '(drill 1.0) (clearance 1.5)')]),
              footprint('R1', 5, 10, [pad(1, 'smd', 'rect', 0, 0, 1, 1, 'A')])]

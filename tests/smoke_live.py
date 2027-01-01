@@ -20,8 +20,6 @@ import time
 from pathlib import Path
 
 RESULTS = []
-TOOLS = {'board_status', 'get_selection', 'highlight', 'render', 'route_batch', 'check_copper', 'commit_copper',
-         'rip_up', 'refill_zones', 'snapshot_to_disk'}
 
 
 def check(name, ok, detail=''):
@@ -36,9 +34,10 @@ def kipy_board():
     return (KiCad(socket_path=sock, timeout_ms=5000) if sock else KiCad(timeout_ms=5000)).get_board()
 
 
-def board_path(b):
-    doc = b.document
-    return (Path(doc.project.path) / doc.board_filename if doc.project.path else Path(doc.board_filename)).resolve()
+def board_path():
+    """The open board's path on this machine, as the server sees it (WAYMARK_PATH_MAP applied)."""
+    from waymark.live import LiveBoard
+    return LiveBoard().doc_path()
 
 
 def file_state(p):
@@ -72,9 +71,10 @@ def wait_editor(kb, busy, timeout=180):
 async def run(args):
     from mcp import Client
     from mcp.client.stdio import StdioServerParameters
+    from waymark.server import TOOL_MODULES
 
     kb = kipy_board()
-    board = board_path(kb)
+    board = board_path()
     print(f'board open in KiCad: {board}')
     on_disk = file_state(board)
     root = Path(args.run_root or tempfile.mkdtemp(prefix='waymark-smoke-'))
@@ -98,11 +98,12 @@ async def run(args):
 
         tools = await client.list_tools()
         names = {t.name for t in tools.tools}
-        check('the 10 tools are published', names == TOOLS, sorted(names ^ TOOLS))
+        tools_here = {t.name for m in TOOL_MODULES for t in m.TOOLS}
+        check(f'the {len(tools_here)} tools are published', names == tools_here, sorted(names ^ tools_here))
         check('the server sends its instructions', 'refill_zones' in (client.instructions or ''))
 
         # ---- reads
-        e, _ = await call('board_status', detail='summary')
+        e, _ = await call('board_status', detail='full')
         if not check('board_status ok', e['ok'], (e['error'] or {}).get('message')):
             return
         check('KiCad is 10.0.x', ' 10.0.' in (e['kicad'] or ''), e['kicad'])
@@ -112,7 +113,7 @@ async def run(args):
         check('the board has open connections', opens, f'{len(opens)} open')
         e, _ = await call('board_status')
         check('board_status brief reuses the DRC while the board is unchanged', e['drc_reused_from_call'] == 1)
-        e, imgs = await call('render')
+        e, imgs = await call('render', image=True)
         check('render returns a PNG', e['ok'] and imgs and imgs[0].mime_type == 'image/png' and Path(e['png_path']).exists())
         e, _ = await call('get_selection')
         check('get_selection ok', e['ok'], e['summary'])
@@ -125,6 +126,10 @@ async def run(args):
             await call('board_status')
             left = {i.id.value for i in kb.get_selection() if hasattr(i, 'id')}
             check("the next call removes Waymark's highlight", not (left & {x['uuid'] for x in e['items']}))
+            e, _ = await call('query', part=pad.split('.')[0])
+            check('query lists the part\'s pads', e['ok'] and pad in json.dumps(e), e['summary'][:120])
+        e, _ = await call('diagnose')
+        check('diagnose ok', e['ok'], e['summary'][:120])
         snap = root / 'snapshot'
         e, _ = await call('snapshot_to_disk', path=str(snap))
         check('snapshot_to_disk writes the live board outside the project', e['ok'] and Path(e['files']['pcb']).exists())

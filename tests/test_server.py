@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,7 @@ from waymark import CONTRACT
 from waymark.boardtext import BoardText
 from waymark.drc import KICAD_CLI, new_violations, run_refill_drc
 from waymark.envelope import WaymarkError
-from waymark.live import busy_retry, AsBusy, guard_write
+from waymark.live import AsBusy, LiveBoard, busy_retry, guard_write, to_local
 
 from conftest import DATA, STEM
 
@@ -62,6 +63,48 @@ def test_wrong_board(server, tmp_path):
     env, _ = call(server, 'board_status', board=str(tmp_path / 'other.kicad_pcb'))
     assert env['error']['code'] == 'WRONG_BOARD'
     assert env['error']['details']['open_board'] == server.board
+
+
+def test_path_map():
+    """WAYMARK_PATH_MAP: whole folder names, the longest match, anything else unchanged."""
+    m = '/Volumes/devbox=/home/me, /Volumes/devbox/big = /data/big'
+    assert str(to_local('/Volumes/devbox/p/b.kicad_pcb', m)) == '/home/me/p/b.kicad_pcb'
+    assert str(to_local('/Volumes/devbox/big/b.kicad_pcb', m)) == '/data/big/b.kicad_pcb'
+    assert str(to_local('/Volumes/devbox', m)) == '/home/me'
+    assert str(to_local('/Volumes/devbox2/b.kicad_pcb', m)) == '/Volumes/devbox2/b.kicad_pcb'
+    assert str(to_local('/x/b.kicad_pcb', '')) == '/x/b.kicad_pcb'
+    for bad in ('/Volumes/devbox', '/a=', 'a=/b', '=/b'):
+        with pytest.raises(WaymarkError, match='WAYMARK_PATH_MAP'):
+            to_local('/x/b.kicad_pcb', bad)
+
+
+def test_open_board_on_another_computer(server, monkeypatch):
+    """KiCad names the board by its own machine's path; LiveBoard gives this machine's, and `board` may be either."""
+    here = Path(server.board)
+    doc = SimpleNamespace(project=SimpleNamespace(path='/Volumes/devbox/proj'), board_filename=here.name)
+    live = LiveBoard()
+    monkeypatch.setattr(live, '_call', lambda fn: fn(SimpleNamespace(document=doc)))
+    monkeypatch.setattr(server.live, 'doc_path', live.doc_path)
+    theirs = f'/Volumes/devbox/proj/{here.name}'
+    for asked in (theirs, server.board):                      # unmapped: refused, whichever path is asked for
+        env, _ = server.call('board_status', {'board': asked})
+        assert env['error']['code'] == 'NO_BOARD' and 'WAYMARK_PATH_MAP' in env['error']['message']
+        assert env['error']['details']['open_board'] == theirs
+    monkeypatch.setenv('WAYMARK_PATH_MAP', f'/Volumes/devbox/proj={here.parent}')
+    for asked in (theirs, server.board):
+        env, _ = server.call('board_status', {'board': asked, 'sections': ['rules']})
+        assert env['ok'] and env['board'] == server.board
+        assert any(r.startswith('Power:') for r in env['rules'])       # the .kicad_pro was read
+
+
+def test_board_without_its_files_is_refused(server):
+    """A missing .kicad_pro alone is a board with no project; with the board file missing too, we can't see it."""
+    board = Path(server.board)
+    board.with_suffix('.kicad_pro').unlink()
+    assert server.call('board_status', {'board': server.board})[0]['ok']
+    board.unlink()
+    env, _ = server.call('board_status', {'board': server.board})
+    assert env['error']['code'] == 'NO_BOARD' and 'save it once' in env['error']['message']
 
 
 def test_no_board(server):

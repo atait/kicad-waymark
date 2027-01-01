@@ -45,6 +45,35 @@ def guard_write(path, project_dir):
                          details={'path': str(path), 'project_dir': str(project_dir)})
 
 
+def to_local(path, spec=None):
+    """`path` as this machine sees it. WAYMARK_PATH_MAP ("/Volumes/devbox=/home/me", comma-separated pairs) says
+    which folder here is which folder on KiCad's machine, for a KiCad on another computer (docs/TOOLS.md §4.18).
+    The longest matching folder wins; a path under none of them is returned unchanged."""
+    spec = os.environ.get('WAYMARK_PATH_MAP', '') if spec is None else spec
+    pairs = []
+    for pair in filter(None, (s.strip() for s in spec.split(','))):
+        theirs, _, ours = (s.strip() for s in pair.partition('='))
+        if not (theirs.startswith('/') and ours.startswith('/')):
+            raise WaymarkError('BAD_INPUT', f'WAYMARK_PATH_MAP: {pair!r} is not "/folder/on/KiCad\'s/machine=/folder/here"',
+                             details={'path_map': spec})
+        pairs.append((Path(theirs), Path(ours)))
+    path = Path(path)
+    for theirs, ours in sorted(pairs, key=lambda p: -len(p[0].parts)):
+        if path == theirs or theirs in path.parents:
+            return ours / path.relative_to(theirs)
+    return path
+
+
+def check_visible(board):
+    """Refuse a board whose files this machine can't see: its .kicad_pro would be missed without a word, and every
+    net class and board minimum with it. A board beside neither file is on another machine, or never saved."""
+    if not (board.is_file() or board.with_suffix('.kicad_pro').is_file()):
+        raise WaymarkError('NO_BOARD', f"KiCad has {board} open, but that file isn't on this machine, so its net classes "
+                           'and rules can\'t be read. If KiCad runs on another computer, set WAYMARK_PATH_MAP to '
+                           '"/folder/on/KiCad\'s/machine=/folder/here"; if the board was never saved, save it once',
+                           details={'open_board': str(board), 'path_map': os.environ.get('WAYMARK_PATH_MAP') or None})
+
+
 def materialize(text, real_board, dest_dir, project_dir=None, name=None, pro=None):
     """Write the board text to dest_dir with the project's .kicad_pro and .kicad_dru beside it; `pro` (a dict)
     replaces the .kicad_pro (KiCad's live netclasses, project.live_pro).
@@ -141,10 +170,11 @@ class LiveBoard:
         return self._info
 
     def doc_path(self):
+        """The open board's path on this machine (WAYMARK_PATH_MAP applied), symlinks resolved."""
         def f(b):
             doc = b.document
             proj = doc.project.path
-            return (Path(proj) / doc.board_filename if proj else Path(doc.board_filename)).resolve()
+            return to_local(Path(proj) / doc.board_filename if proj else Path(doc.board_filename)).resolve()
         return self._call(f)
 
     def get_string(self):

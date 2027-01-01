@@ -1,4 +1,4 @@
-"""Whole-net entries of route_batch (Part F, docs/TOOLS.md §4.17): steiner, chain, star and trunk, on the fixture
+"""Whole-net entries of route_batch (docs/TOOLS.md §4.17): steiner, chain, star and trunk, on the fixture
 board with a net's copper stripped and the fake DRC told the net is open."""
 import copy
 import json

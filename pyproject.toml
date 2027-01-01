@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Waymark: an MCP server that routes, checks and rips up copper on the board open in KiCad 10 (octiroute engine)"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE"]
 authors = [{ name = "Alex Tait" }]
 requires-python = ">=3.11"
 dependencies = [

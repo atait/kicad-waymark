@@ -145,7 +145,7 @@ VALIDATION
     pinned waypoints; refusals; via-free attempts; on the corpus, the 8 legs octiroute used to miss
     (FFC-ride, LSHM-breakout) route on the original's layers with its via count, KiCad DRC clean.
 """
-__version__ = '2.1'      # plan schema 2; 2.1: board-wide shared grids
+__version__ = '2.1'                    # plan schema 2; 2.1: board-wide shared grids
 
 import argparse
 import heapq
@@ -3057,7 +3057,7 @@ def same_net_overlaps(routes, tol=1e-3):
 
 # ----------------------------------------------------------------------------- check: problems as objects
 # Contract 3.6: one object per problem, every key present. message is the human-readable line; the CLI
-# `check` prints these as JSON, and the Waymark server's check_copper returns them unchanged.
+# `check` prints these as JSON, and the server's check_copper returns them unchanged.
 PROBLEM_KEYS = ('kind', 'severity', 'source', 'new', 'message', 'layer', 'at', 'items', 'rule', 'distance',
                 'clearance', 'route')
 _ITEM_KINDS = {'pad', 'track', 'via', 'zone', 'graphic', 'mask_aperture'}

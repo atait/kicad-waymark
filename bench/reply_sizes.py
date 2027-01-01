@@ -1,4 +1,4 @@
-"""Reply sizes of a replay of typical calls (Part B of the helmut_mainboard improvements).
+"""Reply sizes of a replay of typical calls.
 
 Runs one fixed sequence of calls on a board copy with the unit tests' fake KiCad (tests/conftest.py FakeLive) and
 kicad-cli's real refill DRC, and prints the size of each reply: the JSON text the agent reads, and the PNG it is

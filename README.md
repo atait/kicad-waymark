@@ -1,10 +1,12 @@
 # Waymark
 
-Waymark lets an AI agent (Claude Code) route copper on the board you have open in KiCad's PCB editor, while you
+Waymark lets an AI agent route copper on the board you have open in KiCad's PCB editor, while you
 watch. It is an MCP server for stock KiCad 10.0.x: no fork and nothing to build.
 
 The agent says what to connect and how to steer it. Waymark's engine, octiroute, finds the path, checks that it is
 legal, and writes it to the live board as one undo step. Placement, pin assignment, rules and saving stay yours.
+
+![Waymark routing a dense two-layer board in KiCad: the unrouted connections turn into tracks and vias, step by step](docs/waymark-routing.gif)
 
 ## Why route this way
 
@@ -96,6 +98,8 @@ Optional settings (`env` in `.mcp.json`): `WAYMARK_RUN_ROOT` (scratch directory,
 `~/.cache/waymark/runs`), `WAYMARK_FROZEN_NETS` (nets no tool may touch), `KICAD_API_SOCKET` (when several KiCads
 run). See docs/TOOLS.md §5.
 
+**KiCad on another computer**, with the agent on a remote machine or in a VM: see [docs/REMOTE.md](docs/REMOTE.md).
+
 **The viewer pane.** Open `~/.cache/waymark/runs/pane.html` in a browser beside KiCad: it shows the latest
 render, check or batch (planned copper outlined, problems marked) and reloads by itself.
 
@@ -127,11 +131,11 @@ python tests/smoke_live.py            # or: WAYMARK_LIVE=1 python -m pytest test
 python tests/smoke_live.py --busy     # + EDITOR_BUSY: arm the router in KiCad when it asks, then Esc
 ```
 
-## Benchmarks
+## Benchmark
 
 - `bench/reply_sizes.py BOARD [--later BOARD2]` replays typical calls on a board copy (fake KiCad, real DRC) and
   prints each reply's size.
 
 ## License
 
-Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Alex Tait.
+Apache License 2.0; see [LICENSE](LICENSE). Copyright 2026 Alex Tait.
