@@ -1,0 +1,56 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}, ${{ matrix.kicad && 'KiCad 10' || matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: '3.12', kicad: true }     # the only one that runs the real DRC
+          - { os: ubuntu-24.04, python: '3.11' }
+          - { os: ubuntu-24.04, python: '3.14' }
+          - { os: macos-latest, python: '3.13' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1     # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951   # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          cache-dependency-glob: pyproject.toml
+
+      - name: Install KiCad 10
+        if: matrix.kicad
+        run: |
+          sudo add-apt-repository --yes ppa:kicad/kicad-10.0-releases
+          sudo apt-get install --yes --no-install-recommends kicad
+          kicad-cli version
+
+      - name: Install Waymark
+        run: |
+          uv venv
+          uv pip install -e '.[test]'
+
+      - name: Test
+        run: uv run --no-sync pytest -ra
+
+      - name: Build the package, and set up a project with it
+        if: matrix.kicad
+        run: |
+          uv build
+          mkdir "$RUNNER_TEMP/board"
+          uvx --from dist/*.whl kicad-waymark init "$RUNNER_TEMP/board" --from dist/*.whl

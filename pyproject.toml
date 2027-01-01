@@ -5,12 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kicad-waymark"
 version = "0.1.0"
-description = "Waymark: an MCP server that routes, checks and rips up copper on the board open in KiCad 10 (octiroute engine)"
+description = "Lets an AI agent route copper on the board you have open in KiCad 10, while you watch (MCP server)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Alex Tait" }]
 requires-python = ">=3.11"
+keywords = ["kicad", "pcb", "routing", "autorouter", "mcp", "agent", "eda"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
 dependencies = [
     "mcp==2.3.0",
     "kicad-python==0.8.0",      # kipy for KiCad 10.0.x (stock IPC API)
@@ -29,11 +39,12 @@ waymark-mcp = "waymark.server:main"
 octiroute = "octiroute:main"
 
 [tool.setuptools]
-packages = ["waymark", "waymark.tools"]
+packages = ["waymark", "waymark.tools", "waymark.skill"]
 py-modules = ["octiroute"]
 
 [tool.setuptools.package-data]
-waymark = ["instructions.md", "skill/SKILL.md"]
+waymark = ["instructions.md"]
+"waymark.skill" = ["SKILL.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
