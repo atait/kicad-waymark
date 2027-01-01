@@ -134,7 +134,7 @@ NOTES / LIMITS
     reported as a "note:", same-net overlap as a "warning:"; neither counts as a problem.
   * Exit codes: route/batch: 0 all ok; 2 some route unreachable, in error or with problems.
     check: 0 whenever the check ran (problems are in the JSON); 2 when it couldn't read its input.
-  * Python 3.10+, shapely >= 2.0, numpy, scipy; matplotlib only for --png.
+  * Python 3.10+, shapely >= 2.0, numpy; matplotlib only for --png.
 
 VALIDATION
   * 2026-10-10 (CoinPhysicsBall rev B + CoinProgrammer): the copper model contains KiCad's plotted
@@ -1086,6 +1086,75 @@ class SharedGrid:
         return self.hole_count
 
 
+# ----------------------------------------------------------------------------- connected areas of a grid
+def join(n, a, b):
+    """Connected components of n nodes, where edge i joins a[i] and b[i]: each node's component number, counted in
+    the order of their first nodes. (scipy's connected_components.)"""
+    root = np.arange(n)
+    while len(a):
+        ra, rb = root[a], root[b]
+        apart = ra != rb
+        a, b, ra, rb = a[apart], b[apart], ra[apart], rb[apart]
+        np.minimum.at(root, np.maximum(ra, rb), np.minimum(ra, rb))
+        while True:                                       # follow the links down to the roots
+            up = root[root]
+            if (up == root).all():
+                break
+            root = up
+    return np.unique(root, return_inverse=True)[1]
+
+
+def label(free):
+    """The 8-connected areas of a 2D bool array: (each cell's area from 1, 0 where False; how many areas).
+    Works on the runs of True in each row, joined to the runs they touch in the row above. (scipy's ndimage.label.)"""
+    ny, nx = free.shape
+    step = np.diff(np.pad(free, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    row, first = np.nonzero(step == 1)
+    end = np.nonzero(step == -1)[1]                       # one past the run's last column
+    n, W = len(row), nx + 2
+    lo = np.searchsorted(row * W + end, (row - 1) * W + first, 'left')
+    hi = np.searchsorted(row * W + first, (row - 1) * W + end, 'right')
+    k = np.maximum(hi - lo, 0)                            # run i touches runs lo[i] ... lo[i] + k[i] - 1
+    below = np.repeat(np.arange(n), k)
+    above = np.arange(k.sum()) - np.repeat(np.cumsum(k) - k, k) + np.repeat(lo, k)
+    area = join(n, below, above) + 1
+    out = np.zeros(ny * nx, np.int64)
+    out[free.ravel()] = np.repeat(area, end - first)
+    return out.reshape(ny, nx), int(area.max()) if n else 0
+
+
+def erode(mask):
+    """The cells of a 2D bool array whose 8 neighbours are all True too; outside the array is False."""
+    m = np.pad(mask, 1)
+    m = m[:-2] & m[1:-1] & m[2:]
+    return m[:, :-2] & m[:, 1:-1] & m[:, 2:]
+
+
+def grid_components(planes, via=None):
+    """Per layer, each cell's component number, flat (-1 = blocked): 8-connected within a layer (planes: a 2D bool
+    array each), and joined between layers wherever `via` (flat bool) is True and both are free."""
+    labs, n = [], 0
+    for a in planes:
+        lab, k = label(a)
+        lab = lab.ravel()
+        lab[lab > 0] += n
+        labs.append(lab)
+        n += k
+    root = np.arange(n + 1)
+    if via is not None and len(labs) > 1 and n:
+        E = []
+        for i in range(len(labs)):
+            for j in range(i + 1, len(labs)):
+                m = via & (labs[i] > 0) & (labs[j] > 0)
+                if m.any():                               # the distinct label pairs, as one int64 key each (a fast unique)
+                    key = np.unique(labs[i][m] * (n + 1) + labs[j][m])
+                    E.append(np.stack([key // (n + 1), key % (n + 1)], 1))
+        if E:
+            E = np.concatenate(E)
+            root = join(n + 1, E[:, 0], E[:, 1])
+    return [np.where(lab > 0, root[lab], -1) for lab in labs]
+
+
 # ----------------------------------------------------------------------------- the router
 class BudgetExceeded(Exception):
     """The call's wall-time budget ran out (raised between grid-building steps)."""
@@ -1658,32 +1727,9 @@ class Router:
             return cache[key]
         if getattr(self, '_comp', None) is not None:
             return self._comp
-        from scipy import ndimage
-        from scipy.sparse import coo_matrix
-        from scipy.sparse.csgraph import connected_components
-        labs, n = [], 0
-        for l in self.layers:
-            a = np.frombuffer(self.free[l], dtype=bool).reshape(self.ny, self.nx)
-            lab, k = ndimage.label(a, structure=np.ones((3, 3), bool))
-            lab = lab.ravel().astype(np.int64)
-            lab[lab > 0] += n
-            labs.append(lab)
-            n += k
-        root = np.arange(n + 1)
-        if self.viaok is not None and len(self.layers) > 1 and n:
-            v = np.frombuffer(self.viaok, dtype=bool)
-            E = []
-            for i in range(len(labs)):
-                for j in range(i + 1, len(labs)):
-                    m = v & (labs[i] > 0) & (labs[j] > 0)
-                    if m.any():                   # the distinct label pairs, as one int64 key each (a fast unique)
-                        key = np.unique(labs[i][m] * (n + 1) + labs[j][m])
-                        E.append(np.stack([key // (n + 1), key % (n + 1)], 1))
-            if E:
-                E = np.concatenate(E)
-                graph = coo_matrix((np.ones(len(E)), (E[:, 0], E[:, 1])), shape=(n + 1, n + 1))
-                _, root = connected_components(graph, directed=False)
-        self._comp = [np.where(lab > 0, root[lab], -1) for lab in labs]
+        planes = [np.frombuffer(self.free[l], dtype=bool).reshape(self.ny, self.nx) for l in self.layers]
+        via = None if self.viaok is None else np.frombuffer(self.viaok, dtype=bool)
+        self._comp = grid_components(planes, via)
         return self._comp
 
     def _nodes_xy(self):
@@ -1709,7 +1755,6 @@ class Router:
     def wall_blockers(self, comps, limit=8):
         """What walls in the free space of these components: items within a couple of grid steps of its
         boundary nodes. distance = the item's gap to that boundary, less half the track width."""
-        from scipy import ndimage
         comp = self.components()
         X, Y = self._nodes_xy()
         found = {}
@@ -1719,7 +1764,7 @@ class Router:
             mask = np.isin(comp[li], list(comps)).reshape(self.ny, self.nx)
             if not mask.any():
                 continue
-            rim = mask & ~ndimage.binary_erosion(mask, structure=np.ones((3, 3), bool), border_value=0)
+            rim = mask & ~erode(mask)
             idx = np.flatnonzero(rim.ravel())
             if len(idx) > 400:
                 idx = idx[np.linspace(0, len(idx) - 1, 400).astype(int)]

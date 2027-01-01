@@ -178,7 +178,7 @@ shows a real stub.
 Use Konnect for the non-routing work: parts and placement, zones, nets and net classes, design rules, the
 schematic, exports. Never use Konnect to draw, move or delete tracks and vias, to refill zones, to save, or to run
 DRC (its `run_drc` saves the user's file first): `board_status` and `check_copper` are the DRC here. The project's
-`.claude/settings.json` should deny those Konnect tools (see the repo's `examples/`).
+`.claude/settings.json` should deny those Konnect tools (see `docs/INSTALL.md` in the kicad-waymark repo).
 
 ## Long jobs
 

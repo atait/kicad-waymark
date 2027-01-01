@@ -21,27 +21,30 @@ The examples assume an SSH host called `devbox`, the home folder `/home/me` ther
 
 **On the agent's machine**
 
-1. Install Waymark (see the [README](../README.md#install)) and KiCad 10. Waymark uses only its `kicad-cli`, for DRC.
-2. Register Waymark from the project folder, the one you start Claude Code in:
+1. Install KiCad 10. Waymark uses only its `kicad-cli`, for DRC.
+2. In the project folder, the one you start Claude Code in, run `uvx kicad-waymark init` (see [INSTALL.md](INSTALL.md)).
+3. Tell Waymark where KiCad is. This registers it again, for you and this project only:
 
    ```sh
    claude mcp add waymark --scope local \
      --env KICAD_API_SOCKET=ipc:///home/me/kicad.sock \
      --env WAYMARK_PATH_MAP=/Volumes/devbox=/home/me \
-     -- /home/me/micromamba/envs/waymark/bin/python -m waymark.server
+     -- uvx kicad-waymark==0.1.0
    ```
 
-   `--scope local` keeps these paths in your own settings on this machine, and it wins over a `waymark` entry in the
-   project's `.mcp.json`. That matters if the project is shared, or if you also open it on your computer.
+   `--scope local` keeps these paths in your own settings on this machine, and it wins over the `waymark` entry in the
+   project's `.mcp.json`. That matters if the project is shared, or if you also open it on your computer. After an
+   update, change the version here too.
 
-   If the project is only ever used here, you can put the same settings in `.mcp.json`, in the project folder:
+   If the project is only ever used here, add an `env` to the entry `init` wrote in `.mcp.json` instead (`init` keeps
+   it when you update):
 
    ```json
    {
      "mcpServers": {
        "waymark": {
-         "command": "/home/me/micromamba/envs/waymark/bin/python",
-         "args": ["-m", "waymark.server"],
+         "command": "uvx",
+         "args": ["kicad-waymark==0.1.0"],
          "env": {
            "KICAD_API_SOCKET": "ipc:///home/me/kicad.sock",
            "WAYMARK_PATH_MAP": "/Volumes/devbox=/home/me"

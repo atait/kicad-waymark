@@ -13,6 +13,7 @@ search. Each one predicts a kind of failure routing a 428-connection board found
 Findings: {check, kind, severity (high | medium | low), parts, pads, region, evidence {numbers}, suggestion
 {who (human | Konnect | Waymark), text}}.
 """
+import heapq
 import math
 import re
 import time
@@ -586,6 +587,49 @@ def netclass_fit(scope, space, layers, escapes=None):
 
 
 # ---------------------------------------------------------------------------- 4. impact
+def shortest(free, g, src, dst, via=1.5):
+    """A* over a grid, free[layer, row, column]: the length of the shortest path from any cell of src to any of dst,
+    each a list of (layer, row, column); inf when there is none. A step costs g, a diagonal one 1.4142 g, and a move
+    to the next layer `via`, where the cell is free on every layer."""
+    L, H, W = free.shape
+    P = W + 2                                             # a blocked border, so a step never leaves the grid
+    A = (H + 2) * P
+    grid = np.pad(free, ((0, 0), (1, 1), (1, 1)))
+    through = grid.all(axis=0).tobytes()
+    grid = grid.tobytes()
+    goals = {k * A + (j + 1) * P + i + 1 for k, j, i in dst}
+    j1, j2 = min(c[1] for c in dst) + 1, max(c[1] for c in dst) + 1
+    i1, i2 = min(c[2] for c in dst) + 1, max(c[2] for c in dst) + 1
+    diag = 1.4142 * g
+
+    def left(n):                                          # never more than what is left: free steps to the goals' box
+        j, i = n % A // P, n % P
+        y = j1 - j if j < j1 else j - j2 if j > j2 else 0
+        x = i1 - i if i < i1 else i - i2 if i > i2 else 0
+        return x * g + y * (diag - g) if x > y else y * g + x * (diag - g)
+
+    best = {k * A + (j + 1) * P + i + 1: 0.0 for k, j, i in src}
+    heap = [(left(n), 0.0, n) for n in best]
+    heapq.heapify(heap)
+    steps = ((1, g), (-1, g), (P, g), (-P, g), (P + 1, diag), (P - 1, diag), (1 - P, diag), (-P - 1, diag))
+    done = set()
+    while heap:
+        _, d, n = heapq.heappop(heap)
+        if n in goals:
+            return d
+        if n in done:
+            continue
+        done.add(n)
+        moves = [(n + o, d + c) for o, c in steps if grid[n + o]]
+        if through[n % A]:
+            moves += [(m, d + via) for m in (n - A, n + A) if 0 <= m < L * A]
+        for m, t in moves:
+            if m not in done and t < best.get(m, math.inf):
+                best[m] = t
+                heapq.heappush(heap, (t + left(m), t, m))
+    return math.inf
+
+
 class Coarse:
     """A coarse occupancy grid of the board (cell `g` mm, one plane per layer): for each cell, the net whose
     copper (grown by the narrowest class's half width plus clearance) covers it, -1 free, -2 several nets."""
@@ -642,8 +686,6 @@ class Coarse:
         """Shortest coarse path (mm) between two ends for `net` in a window around them, vias 1.5 mm; inf when
         there is none in the window. An end is [(polyline [(x, y), ...], layers)]: its exact escape stubs (or
         just its point), whose cells are open to this net; the path may start anywhere on them."""
-        from scipy.sparse import coo_matrix
-        from scipy.sparse.csgraph import dijkstra
         nid = self.nets.get(net, -3)
         pts = [q for end in (a, b) for line, _ in end for q in line]
         cells = [self.cell(*q) for q in pts]
@@ -666,37 +708,12 @@ class Coarse:
                             free[k, j - j1, i - i1] = True
                             mine.append((k, j - j1, i - i1))
             ends.append(mine)
-        idx = np.arange(L * H * W).reshape(L, H, W)
-        rows, cols, wts = [], [], []
-        for dj, di, cost in ((0, 1, self.g), (1, 0, self.g), (1, 1, self.g * 1.4142), (1, -1, self.g * 1.4142)):
-            if di < 0:
-                a_ = free[:, :H - dj, -di:]
-                b_ = free[:, dj:, :W + di]
-                ia_ = idx[:, :H - dj, -di:]
-                ib_ = idx[:, dj:, :W + di]
-            else:
-                a_ = free[:, :H - dj, :W - di]
-                b_ = free[:, dj:, di:]
-                ia_ = idx[:, :H - dj, :W - di]
-                ib_ = idx[:, dj:, di:]
-            ok = a_ & b_
-            rows.append(ia_[ok])
-            cols.append(ib_[ok])
-            wts.append(np.full(int(ok.sum()), cost))
-        if L > 1:                                         # a via joins every layer of a cell free on all of them
-            allfree = free.all(axis=0)
-            for k in range(L - 1):
-                rows.append(idx[k][allfree])
-                cols.append(idx[k + 1][allfree])
-                wts.append(np.full(int(allfree.sum()), 1.5))
-        r, c, w = np.concatenate(rows), np.concatenate(cols), np.concatenate(wts)
-        G = coo_matrix((w, (r, c)), shape=(L * H * W, L * H * W)).tocsr()
-        src = sorted({int(idx[c]) for c in ends[0]})
-        dst = sorted({int(idx[c]) for c in ends[1]})
-        if not src or not dst:
+        if not ends[0] or not ends[1]:
             return math.inf
-        dist = dijkstra(G, directed=False, indices=src, min_only=True)
-        return float(min(dist[dst]))
+        comp = octiroute.grid_components(free, free.all(axis=0).ravel())
+        if not {int(comp[k][j * W + i]) for k, j, i in ends[0]} & {int(comp[k][j * W + i]) for k, j, i in ends[1]}:
+            return math.inf                               # known at once, without searching the whole window
+        return shortest(free, self.g, ends[0], ends[1])
 
 
 def _end_lines(scope, space, e, layers, esc, plan_by_layer=None):

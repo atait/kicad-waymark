@@ -17,14 +17,14 @@ dependencies = [
     "jsonschema>=4",
     "matplotlib>=3.8",
     "shapely>=2",
-    "scipy>=1.11",
     "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "scipy>=1.11"]      # scipy: the reference in tests/test_graph.py
 
 [project.scripts]
+kicad-waymark = "waymark.cli:main"        # the server, and `kicad-waymark init`
 waymark-mcp = "waymark.server:main"
 octiroute = "octiroute:main"
 
@@ -33,7 +33,7 @@ packages = ["waymark", "waymark.tools"]
 py-modules = ["octiroute"]
 
 [tool.setuptools.package-data]
-waymark = ["instructions.md"]
+waymark = ["instructions.md", "skill/SKILL.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

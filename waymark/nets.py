@@ -15,7 +15,7 @@ is copper planned earlier in the call, the leg depends on that route (route_batc
 import math
 
 import numpy as np
-from scipy.spatial import cKDTree
+import shapely
 from shapely.strtree import STRtree
 
 TOPOLOGIES = ('steiner', 'chain', 'star', 'trunk')
@@ -88,11 +88,17 @@ def points(board, piece, keep=lambda it: True, pads=True):
     return out
 
 
+def distances(src, dst):
+    """The distance from each point of src to the nearest point of dst."""
+    a, b = (shapely.points([(p[0], p[1]) for p in pts]) for pts in (src, dst))
+    return STRtree(b).query_nearest(a, return_distance=True, all_matches=False)[1]
+
+
 def nearest(src, dst, k):
     """The k points of src nearest any point of dst, nearest first, within reach of the closest: [(d, point)]."""
     if not src or not dst:
         return []
-    d, _ = cKDTree(np.array([(p[0], p[1]) for p in dst])).query(np.array([(p[0], p[1]) for p in src]))
+    d = distances(src, dst)
     order = np.argsort(d, kind='stable')
     reach = d[order[0]] + max(5.0, d[order[0]])
     return [(float(d[i]), src[i]) for i in order[:k] if d[i] <= reach]
@@ -102,8 +108,7 @@ def gap(a, b):
     """The shortest distance between two point lists."""
     if not a or not b:
         return math.inf
-    d, _ = cKDTree(np.array([(p[0], p[1]) for p in b])).query(np.array([(p[0], p[1]) for p in a]))
-    return float(d.min())
+    return float(distances(a, b).min())
 
 
 def tee_of(board, seeds, tracks, vias):
