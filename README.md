@@ -6,7 +6,7 @@ stock KiCad 10.
 The agent says what to connect and how to steer it. Waymark's engine finds the path, checks that it is legal, and
 writes it to the live board as one undo step. Placement, pin assignment, rules and saving stay yours.
 
-![Waymark routing a dense two-layer board in KiCad: the unrouted connections turn into tracks and vias, step by step](docs/waymark-routing.gif)
+![Waymark routing a dense two-layer board in KiCad: the unrouted connections turn into tracks and vias, step by step](https://raw.githubusercontent.com/atait/kicad-waymark/main/docs/waymark-routing.gif)
 
 - **Nothing lands unchecked.** Each route passes exact clearance checks and KiCad's own DRC before it is written.
 - **Every change is one undo.** Waymark never saves your file.
@@ -37,7 +37,7 @@ Nothing is installed in your project's Python environment. Two steps are yours:
 **Prefer conda?** If your environment already has numpy, this downloads about 30% less. Activate it, run
 `pip install kicad-waymark`, then `kicad-waymark init --runner env` in your project folder.
 
-Updates, permissions, other agents and working beside Konnect are in [docs/INSTALL.md](docs/INSTALL.md).
+Updates, permissions, other agents and working beside Konnect are in [docs/INSTALL.md](https://github.com/atait/kicad-waymark/blob/main/docs/INSTALL.md).
 
 ## Use
 
@@ -57,10 +57,10 @@ parts, create zones or edit the schematic.
 
 ## More
 
-- [docs/INSTALL.md](docs/INSTALL.md): options, updates, permissions, Konnect
-- [docs/REMOTE.md](docs/REMOTE.md): the agent on one computer, KiCad on another
-- [docs/TOOLS.md](docs/TOOLS.md): what each tool takes, returns and refuses
-- [docs/COMPARISON.md](docs/COMPARISON.md): next to autorouters and other KiCad agents
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): running from source, tests
+- [docs/INSTALL.md](https://github.com/atait/kicad-waymark/blob/main/docs/INSTALL.md): options, updates, permissions, Konnect
+- [docs/REMOTE.md](https://github.com/atait/kicad-waymark/blob/main/docs/REMOTE.md): the agent on one computer, KiCad on another
+- [docs/TOOLS.md](https://github.com/atait/kicad-waymark/blob/main/docs/TOOLS.md): what each tool takes, returns and refuses
+- [docs/COMPARISON.md](https://github.com/atait/kicad-waymark/blob/main/docs/COMPARISON.md): next to autorouters and other KiCad agents
+- [docs/DEVELOPMENT.md](https://github.com/atait/kicad-waymark/blob/main/docs/DEVELOPMENT.md): running from source, tests
 
-Apache License 2.0; see [LICENSE](LICENSE). Copyright 2026 Alex Tait.
+Apache License 2.0; see [LICENSE](https://github.com/atait/kicad-waymark/blob/main/LICENSE). Copyright 2026 Alex Tait.
